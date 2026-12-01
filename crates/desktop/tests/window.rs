@@ -182,6 +182,103 @@ fn selecting_a_row_loads_its_body_in_the_reader() {
 }
 
 #[test]
+fn searches_use_the_upstream_query_language_and_within_scope() {
+    let fixture = Fixture::new(3);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+
+    let wait_for =
+        |view: &gpui::Entity<AppView>, cx: &mut gpui::VisualTestContext, expected: u64| -> bool {
+            let deadline = Instant::now() + DEADLINE;
+            while Instant::now() < deadline {
+                cx.update(|_, cx| {
+                    view.update(cx, |view, cx| {
+                        view.drain_once(cx);
+                    });
+                });
+                cx.run_until_parked();
+                if cx.read(|cx| view.read(cx).message_count()) == expected {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+
+    let deadline = Instant::now() + DEADLINE;
+    let mut ready = false;
+    while Instant::now() < deadline {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.drain_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        if cx.read(|cx| view.read(cx).message_count()) == 3 {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready, "the archive opened before searching");
+
+    // A metadata filter is answered from the index.
+    view.update(cx, |view, cx| {
+        view.run_search("subject:Message 1", false, cx);
+    });
+    let matched = wait_for(&view, cx, 1);
+    let count = cx.read(|cx| view.read(cx).message_count());
+    let committed = cx.read(|cx| view.read(cx).committed_query().to_string());
+    let error = cx.read(|cx| view.read(cx).search_error().map(str::to_owned));
+    assert!(
+        matched,
+        "subject filter matched one message; count={count} committed={committed:?} error={error:?}"
+    );
+
+    // A body term takes the bounded full-text path.
+    view.update(cx, |view, cx| {
+        view.run_search("body:\"Body number 2\"", false, cx);
+    });
+    assert!(wait_for(&view, cx, 1), "body filter matched one message");
+    let committed = cx.read(|cx| view.read(cx).committed_query().to_string());
+    assert_eq!(committed, "body:\"Body number 2\"");
+
+    // Freeze the current results, then narrow inside them.
+    view.update(cx, |view, cx| {
+        view.run_search("subject:Message", false, cx);
+    });
+    assert!(wait_for(&view, cx, 3), "the broad search matched all three");
+    view.update(cx, |view, cx| {
+        view.run_search("body:\"Body number 2\"", true, cx);
+    });
+    assert!(
+        wait_for(&view, cx, 1),
+        "the within-results search kept only the match"
+    );
+
+    // An invalid filter is reported inline and never reaches the backend.
+    view.update(cx, |view, cx| {
+        view.run_search("after:2024-13-45", false, cx);
+    });
+    cx.run_until_parked();
+    let error = cx.read(|cx| view.read(cx).search_error().map(str::to_owned));
+    assert!(error.is_some(), "the invalid date is reported");
+    let count = cx.read(|cx| view.read(cx).message_count());
+    assert_eq!(count, 1, "the previous complete results stay");
+}
+
+#[test]
 fn a_missing_path_leaves_the_window_empty() {
     let fixture = Fixture::new(0);
     let missing = fixture.dir.path().join("absent.mbox");

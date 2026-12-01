@@ -37,11 +37,11 @@ semantics come from the upstream backend, not from an approximation.
 | Upstream | Source | Desktop route | Status |
 |---|---|---|---|
 | query grammar | `search/query.rs` | search field, syntax help and filter sheet | done (parsed by upstream) |
-| metadata matching | `search/metadata.rs` | paged metadata predicate | pending |
-| full-text, `body:`, `filename:` | `search/fulltext.rs` | bounded paged body scan with cancellation | pending |
-| free text searches body and metadata | `search/mod.rs` | same upstream predicate | pending |
-| invalid filter reporting | `SearchQuery::invalid` | inline error, query not run | pending |
-| search history | `app.rs` session history | session-local bounded menu | pending |
+| metadata matching | `search/metadata.rs` | paged metadata predicate | done |
+| full-text, `body:`, `filename:` | `search/fulltext.rs` | bounded paged body scan with cancellation | done |
+| free text searches body and metadata | `search/mod.rs` | same upstream predicate | done |
+| invalid filter reporting | `SearchQuery::invalid` | inline error, query not run | done |
+| search history | `app.rs` session history | session-local bounded menu | done |
 
 ## Export
 

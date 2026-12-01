@@ -50,6 +50,20 @@ pub const SEARCH_TEXT_BUDGET: u64 = 16 * 1024 * 1024;
 /// flat mode with an explicit message.
 pub const MAX_THREAD_MESSAGES: u64 = 50_000;
 
+/// Terms of `query` the upstream parser could not understand, as typed.
+///
+/// A window uses this to report an invalid filter before a search is sent.
+#[must_use]
+pub fn query_problems(query: &str) -> Vec<String> {
+    parse_query(query).invalid
+}
+
+/// Whether `query` needs the bounded body scan rather than metadata alone.
+#[must_use]
+pub fn query_needs_body_scan(query: &str) -> bool {
+    needs_body_scan(&parse_query(query))
+}
+
 /// Build and publish one view.
 pub fn build_view(
     database: &Database,

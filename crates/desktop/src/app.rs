@@ -27,6 +27,8 @@ use gpui::Focusable;
 use gpui::SharedString;
 use gpui::Task;
 use gpui::Window;
+use mbox_archive::query_needs_body_scan;
+use mbox_archive::query_problems;
 use mbox_archive::Direction;
 use mbox_archive::ExportFormat;
 use mbox_archive::ExportNaming;
@@ -55,6 +57,8 @@ use silvestris::command::CommandScope;
 use silvestris::controls::icon_text;
 use silvestris::controls::Button;
 use silvestris::controls::CellContext;
+use silvestris::controls::CheckState;
+use silvestris::controls::Checkbox;
 use silvestris::controls::ColumnAlign;
 use silvestris::controls::ColumnStore;
 use silvestris::controls::ControlSize;
@@ -62,12 +66,16 @@ use silvestris::controls::GridLines;
 use silvestris::controls::MemoryColumns;
 use silvestris::controls::PagedRows;
 use silvestris::controls::RowAccessory;
+use silvestris::controls::Scope as ScopeChoice;
+use silvestris::controls::ScopeBar;
 use silvestris::controls::SortDirection;
 use silvestris::controls::SourceList;
 use silvestris::controls::SourceListEvent;
 use silvestris::controls::TableColumn;
 use silvestris::controls::TableEvent;
 use silvestris::controls::TableView;
+use silvestris::controls::TextField;
+use silvestris::controls::TextFieldEvent;
 use silvestris::core::command::CommandDescriptor;
 use silvestris::core::command::CommandId;
 use silvestris::core::command::MenuEntry;
@@ -82,6 +90,7 @@ use silvestris::file_panel::SavePanel;
 use silvestris::file_panel::StdFsProvider;
 use silvestris::shell::Shell;
 use silvestris::split::SplitView;
+use silvestris::standard_menus::ids as menu_ids;
 use silvestris::standard_menus::MenuBar;
 use silvestris::standard_menus::StandardMenus;
 use silvestris::standard_windows::AppMetadata;
@@ -192,6 +201,62 @@ fn pending_key(index: usize) -> SharedString {
     format!("pending:{index}").into()
 }
 
+/// Most committed searches kept for the session-local history menu.
+const SEARCH_HISTORY: usize = 20;
+
+/// The field controls of the advanced filter panel.
+struct FilterFields {
+    from: Entity<TextField>,
+    to: Entity<TextField>,
+    cc: Entity<TextField>,
+    subject: Entity<TextField>,
+    body: Entity<TextField>,
+    label: Entity<TextField>,
+    filename: Entity<TextField>,
+    after: Entity<TextField>,
+    before: Entity<TextField>,
+    size: Entity<TextField>,
+}
+
+fn filter_field(
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+    placeholder: &'static str,
+) -> Entity<TextField> {
+    cx.new(|cx| {
+        let mut field = TextField::new(window, cx);
+        field.set_size(ControlSize::Small, cx);
+        field.set_placeholder(placeholder, cx);
+        field
+    })
+}
+
+/// A filter value as an upstream query term. Whitespace needs quotes, which
+/// make the upstream parser treat the value as one phrase.
+fn field_term(field: &str, value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.chars().any(char::is_whitespace) {
+        Some(format!("{field}:\"{value}\""))
+    } else {
+        Some(format!("{field}:{value}"))
+    }
+}
+
+/// A small caption above one filter field.
+fn label_control(label: &'static str, control: Entity<TextField>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .w(px(150.))
+        .child(div().text_size(px(10.)).child(label))
+        .child(control)
+        .into_any_element()
+}
+
 /// Parse a key back into a sequence, if the row was loaded.
 fn sequence_of(key: &str) -> Option<u64> {
     if key.starts_with("pending:") {
@@ -219,6 +284,18 @@ pub struct AppView {
     keys: Rc<RefCell<RowKeys>>,
     labels: Vec<(String, u64)>,
     scope: Scope,
+    search: Entity<TextField>,
+    search_query: String,
+    search_pending: bool,
+    search_error: Option<String>,
+    search_history: Vec<String>,
+    history_open: bool,
+    within_active: bool,
+    within_view: Option<u64>,
+    search_debounce: Option<Task<()>>,
+    filters: FilterFields,
+    filters_open: bool,
+    filter_attachments: bool,
     view_total: u64,
     selected_count: usize,
     sort: SortKey,
@@ -277,6 +354,26 @@ impl AppView {
 
         let counts: Rc<RefCell<BTreeMap<String, usize>>> = Rc::new(RefCell::new(BTreeMap::new()));
         let reader = cx.new(|cx| ReaderView::new(window, cx));
+        let search = cx.new(|cx| {
+            let mut field = TextField::new(window, cx);
+            field.set_size(ControlSize::Small, cx);
+            field.set_search(true, cx);
+            field.set_label("Search", cx);
+            field.set_placeholder("Search messages", cx);
+            field
+        });
+        let filters = FilterFields {
+            from: filter_field(window, cx, "From"),
+            to: filter_field(window, cx, "To"),
+            cc: filter_field(window, cx, "Cc"),
+            subject: filter_field(window, cx, "Subject"),
+            body: filter_field(window, cx, "Body"),
+            label: filter_field(window, cx, "Label"),
+            filename: filter_field(window, cx, "Filename"),
+            after: filter_field(window, cx, "After 2024-01-01"),
+            before: filter_field(window, cx, "Before 2024-12-31"),
+            size: filter_field(window, cx, "Size >1mb"),
+        };
         // The initial tree is one section with one unique row; `replace`
         // rejects only duplicate or empty ids, which cannot occur here.
         let sources = cx.new(|cx| {
@@ -310,6 +407,18 @@ impl AppView {
             keys,
             labels: Vec::new(),
             scope: Scope::All,
+            search,
+            search_query: String::new(),
+            search_pending: false,
+            search_error: None,
+            search_history: Vec::new(),
+            history_open: false,
+            within_active: false,
+            within_view: None,
+            search_debounce: None,
+            filters,
+            filters_open: false,
+            filter_attachments: false,
             view_total: 0,
             selected_count: 0,
             sort: SortKey::Date,
@@ -343,6 +452,11 @@ impl AppView {
                 view.reader_event(event, window, cx);
             },
         );
+        view._subscriptions.push(subscription);
+        let search = view.search.clone();
+        let subscription = cx.subscribe(&search, |view, _, event: &TextFieldEvent, cx| {
+            view.search_event(event, cx);
+        });
         view._subscriptions.push(subscription);
         view.sync_view_commands(cx);
         if let Some(path) = initial {
@@ -378,6 +492,7 @@ impl AppView {
             cx.listener(|view, _: &CommandId, _, cx| view.set_layout(LayoutMode::Vertical, cx));
         let list = cx.listener(|view, _: &CommandId, _, cx| view.set_layout(LayoutMode::List, cx));
         let help = cx.listener(|view, _: &CommandId, window, cx| view.show_help(window, cx));
+        let find = cx.listener(|view, _: &CommandId, window, cx| view.focus_search(window, cx));
         self.commands.update(cx, |registry, cx| {
             Self::add_command(
                 registry,
@@ -444,6 +559,12 @@ impl AppView {
                 help,
                 cx,
             );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(menu_ids::FIND, "Find").shortcut("secondary-f"),
+                find,
+                cx,
+            );
         });
         self.menus.install(&self.commands, cx);
         self.sync_recent(cx);
@@ -500,6 +621,37 @@ impl AppView {
         cx.notify();
     }
 
+    /// Set the search field and run the query. `within` freezes the current
+    /// result view as the search scope. History, commands and tests use this.
+    pub fn run_search(&mut self, query: impl Into<String>, within: bool, cx: &mut Context<Self>) {
+        let query = query.into();
+        self.search
+            .update(cx, |field, cx| field.set_text(query, cx));
+        self.within_active = within;
+        self.within_view = if within {
+            self.session.view().map(|view| view.id)
+        } else {
+            None
+        };
+        self.commit_search(cx);
+    }
+
+    /// The last query that reached the backend.
+    #[must_use]
+    pub fn committed_query(&self) -> &str {
+        &self.search_query
+    }
+
+    /// The inline search error, when the parser rejected a term.
+    #[must_use]
+    pub fn search_error(&self) -> Option<&str> {
+        self.search_error.as_deref()
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
     /// Poll the worker lanes. A frame drains a bounded burst; while idle the
     /// interval is longer, so an open window does not spin.
     fn start_pump(&mut self, cx: &mut Context<Self>) {
@@ -526,6 +678,7 @@ impl AppView {
                 self.labels.clear();
                 self.scope = Scope::All;
                 self.reader.update(cx, |reader, cx| reader.clear(cx));
+                self.reset_search(cx);
                 self.view_total = info.message_count;
                 self.sort = SortKey::Date;
                 self.direction = Direction::Descending;
@@ -560,6 +713,7 @@ impl AppView {
                 self.labels.clear();
                 self.scope = Scope::All;
                 self.reader.update(cx, |reader, cx| reader.clear(cx));
+                self.reset_search(cx);
                 self.rows.update(cx, |rows, cx| {
                     rows.clear_selection();
                     rows.set_shape(0, 0);
@@ -571,6 +725,7 @@ impl AppView {
             SessionUpdate::ViewBuilt(view) => {
                 let count = usize::try_from(view.total).unwrap_or(usize::MAX);
                 self.view_total = view.total;
+                self.search_pending = false;
                 self.keys.borrow_mut().clear();
                 self.rows.update(cx, |rows, cx| {
                     rows.set_shape(view.id, count);
@@ -614,6 +769,10 @@ impl AppView {
                 self.status = progress_line(&progress).into();
             }
             SessionUpdate::Failed(message) => {
+                if self.search_pending {
+                    self.search_error = Some(message.clone());
+                    self.search_pending = false;
+                }
                 self.last_error = Some(message.clone());
                 self.status = message.into();
             }
@@ -905,6 +1064,7 @@ impl AppView {
                 self.keys.borrow_mut().clear();
                 self.labels.clear();
                 self.scope = Scope::All;
+                self.reset_search(cx);
                 self.view_total = 0;
                 self.lead = None;
                 self.selected_count = 0;
@@ -970,6 +1130,8 @@ impl AppView {
             return;
         }
         self.scope = next;
+        self.within_active = false;
+        self.within_view = None;
         self.request_current_view(cx);
     }
 
@@ -978,13 +1140,22 @@ impl AppView {
             Scope::All => None,
             Scope::Label(label) => Some(label.clone()),
         };
+        let within = if self.within_active {
+            self.within_view
+                .or_else(|| self.session.view().map(|view| view.id))
+        } else {
+            None
+        };
+        if self.within_active {
+            self.within_view = within;
+        }
         let spec = ViewSpec {
-            query: String::new(),
+            query: self.search_query.clone(),
             label,
             sort: self.sort,
             direction: self.direction,
             threaded: false,
-            within: None,
+            within,
         };
         self.lead = None;
         self.selected_count = 0;
@@ -992,11 +1163,334 @@ impl AppView {
             rows.clear_selection();
             cx.notify();
         });
-        self.status = "Building the view\u{2026}".into();
+        self.status = if self.search_query.is_empty() {
+            "Building the view\u{2026}".into()
+        } else {
+            "Searching\u{2026}".into()
+        };
         if let Err(error) = self.session.request_view(spec) {
             self.report_session(error, cx);
         }
         cx.notify();
+    }
+
+    fn apply_filters(&mut self, cx: &mut Context<Self>) {
+        let mut terms: Vec<String> = Vec::new();
+        for (field, control) in [
+            ("from", &self.filters.from),
+            ("to", &self.filters.to),
+            ("cc", &self.filters.cc),
+            ("subject", &self.filters.subject),
+            ("body", &self.filters.body),
+            ("label", &self.filters.label),
+            ("filename", &self.filters.filename),
+        ] {
+            if let Some(term) = field_term(field, control.read(cx).text()) {
+                terms.push(term);
+            }
+        }
+        for (prefix, control) in [
+            ("after", &self.filters.after),
+            ("before", &self.filters.before),
+            ("size", &self.filters.size),
+        ] {
+            let value = control.read(cx).text().trim();
+            if !value.is_empty() {
+                terms.push(format!("{prefix}:{value}"));
+            }
+        }
+        if self.filter_attachments {
+            terms.push("has:attachment".to_string());
+        }
+        if terms.is_empty() {
+            self.filters_open = false;
+            cx.notify();
+            return;
+        }
+        let addition = terms.join(" ");
+        let current = self.search.read(cx).text().trim().to_string();
+        let combined = if current.is_empty() {
+            addition
+        } else {
+            format!("{current} {addition}")
+        };
+        self.search
+            .update(cx, |field, cx| field.set_text(combined, cx));
+        self.filters_open = false;
+        self.commit_search(cx);
+    }
+
+    fn filter_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let attachments = Checkbox::new("filter-attachments", "Has attachment")
+            .size(ControlSize::Small)
+            .checked(self.filter_attachments)
+            .on_change(cx.listener(|view, state: &CheckState, _, cx| {
+                view.filter_attachments = *state == CheckState::On;
+                cx.notify();
+            }));
+        let apply = Button::new("filter-apply", "Apply Filters")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, _, cx| view.apply_filters(cx)));
+        let close = Button::new("filter-close", "Cancel")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.filters_open = false;
+                cx.notify();
+            }));
+        let mut first = div().flex().items_end().gap(px(6.));
+        for (label, control) in [
+            ("From", &self.filters.from),
+            ("To", &self.filters.to),
+            ("Cc", &self.filters.cc),
+            ("Subject", &self.filters.subject),
+            ("Body", &self.filters.body),
+        ] {
+            first = first.child(label_control(label, control.clone()));
+        }
+        let mut second = div().flex().items_end().gap(px(6.));
+        for (label, control) in [
+            ("Label", &self.filters.label),
+            ("Filename", &self.filters.filename),
+            ("After", &self.filters.after),
+            ("Before", &self.filters.before),
+            ("Size", &self.filters.size),
+        ] {
+            second = second.child(label_control(label, control.clone()));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(8.))
+            .border_t_1()
+            .border_color(silvestris::convert::hsla(theme.colors.separator))
+            .child(first)
+            .child(second)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(attachments)
+                    .child(apply)
+                    .child(close),
+            )
+            .into_any_element()
+    }
+
+    fn search_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let search = self.search.clone();
+        let scope = ScopeBar::new(
+            "search-scope",
+            "Search scope",
+            vec![
+                ScopeChoice::new("all", "All Messages"),
+                ScopeChoice::new("within", "Within Results"),
+            ],
+        )
+        .selected(if self.within_active { "within" } else { "all" })
+        .on_select(cx.listener(|view, id: &SharedString, _, cx| {
+            view.set_within_scope(id.as_ref() == "within", cx);
+        }));
+        let run = Button::new("search-run", "Search")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, _, cx| view.commit_search(cx)));
+        let clear = Button::new("search-clear", "Clear")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, _, cx| view.clear_search(cx)));
+        let history = Button::new("search-history", "History")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.history_open = !view.history_open;
+                cx.notify();
+            }));
+        let syntax = Button::new("search-syntax", "Syntax\u{2026}")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, window, cx| view.show_syntax_help(window, cx)));
+        let filters = Button::new(
+            "search-filters",
+            if self.filters_open {
+                "Hide Filters"
+            } else {
+                "Filters\u{2026}"
+            },
+        )
+        .size(ControlSize::Small)
+        .on_click(cx.listener(|view, _, _, cx| {
+            view.filters_open = !view.filters_open;
+            cx.notify();
+        }));
+        let error = self.search_error.clone();
+        let mut history_list = div().flex().flex_wrap().gap(px(4.));
+        if self.history_open {
+            for (index, query) in self.search_history.iter().take(8).cloned().enumerate() {
+                history_list = history_list.child(
+                    Button::new(
+                        SharedString::from(format!("search-history-{index}")),
+                        SharedString::from(query),
+                    )
+                    .size(ControlSize::Mini)
+                    .on_click(cx.listener(move |view, _, _, cx| view.use_history(index, cx))),
+                );
+            }
+        }
+        let panel = self.filters_open.then(|| self.filter_panel(cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(8.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(silvestris::convert::hsla(theme.colors.separator))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().min_w(px(180.)).child(search))
+                    .child(scope)
+                    .child(run)
+                    .child(clear)
+                    .child(history)
+                    .child(syntax)
+                    .child(filters),
+            )
+            .when(self.history_open, |row| row.child(history_list))
+            .when_some(error, |row, error| {
+                row.child(
+                    div()
+                        .text_size(px(theme.type_.size_small))
+                        .text_color(silvestris::convert::hsla(theme.colors.error))
+                        .child(error),
+                )
+            })
+            .when_some(panel, |row, panel| row.child(panel))
+            .into_any_element()
+    }
+
+    fn reset_search(&mut self, cx: &mut Context<Self>) {
+        self.search_debounce = None;
+        self.search.update(cx, |field, cx| field.set_text("", cx));
+        self.search_query.clear();
+        self.search_pending = false;
+        self.search_error = None;
+        self.within_active = false;
+        self.within_view = None;
+        self.history_open = false;
+        self.filters_open = false;
+        self.filter_attachments = false;
+    }
+
+    fn search_event(&mut self, event: &TextFieldEvent, cx: &mut Context<Self>) {
+        match event {
+            TextFieldEvent::Changed => {
+                let text = self.search.read(cx).text().to_string();
+                self.search_error = query_problems(&text).first().map(|term| {
+                    format!("The search does not understand {term}; see Syntax for the filters.")
+                });
+                self.schedule_search(cx);
+                cx.notify();
+            }
+            TextFieldEvent::Submitted => self.commit_search(cx),
+            TextFieldEvent::EndedEditing => {}
+        }
+    }
+
+    /// Commit a cheap metadata search after the user stops typing. Queries
+    /// that need the body scan wait for Return or the Search button.
+    fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        self.search_debounce = None;
+        let text = self.search.read(cx).text().trim().to_string();
+        if text == self.search_query
+            || text.is_empty()
+            || !query_problems(&text).is_empty()
+            || query_needs_body_scan(&text)
+        {
+            return;
+        }
+        self.search_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |view, cx| view.commit_search(cx));
+        }));
+    }
+
+    fn commit_search(&mut self, cx: &mut Context<Self>) {
+        self.search_debounce = None;
+        let text = self.search.read(cx).text().trim().to_string();
+        if let Some(term) = query_problems(&text).first() {
+            self.search_error = Some(format!(
+                "The search does not understand {term}; see Syntax for the filters."
+            ));
+            cx.notify();
+            return;
+        }
+        self.search_error = None;
+        if !text.is_empty() {
+            self.search_history.retain(|entry| entry != &text);
+            self.search_history.insert(0, text.clone());
+            self.search_history.truncate(SEARCH_HISTORY);
+        }
+        self.search_query = text;
+        self.search_pending = true;
+        self.history_open = false;
+        self.request_current_view(cx);
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_debounce = None;
+        self.search.update(cx, |field, cx| field.set_text("", cx));
+        self.search_query.clear();
+        self.search_error = None;
+        self.search_pending = false;
+        self.request_current_view(cx);
+    }
+
+    fn set_within_scope(&mut self, within: bool, cx: &mut Context<Self>) {
+        if self.within_active == within {
+            return;
+        }
+        self.within_active = within;
+        self.within_view = if within {
+            self.session.view().map(|view| view.id)
+        } else {
+            None
+        };
+        if !self.search_query.is_empty() {
+            self.commit_search(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn use_history(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(query) = self.search_history.get(index).cloned() else {
+            return;
+        };
+        self.search
+            .update(cx, |field, cx| field.set_text(query, cx));
+        self.history_open = false;
+        self.commit_search(cx);
+    }
+
+    fn show_syntax_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let syntax = "from:alice  to:bob  cc:carol  subject:invoice\n\
+                      body:receipt  label:Work  filename:report.pdf  id:abc@example\n\
+                      has:attachment  has:no-attachment\n\
+                      after:2024-01-01  before:2024-12-31  date:2024-03  size:>1mb\n\
+                      A leading - negates a term; OR joins two terms; quoted text\n\
+                      matches the whole phrase. Date and size filters always combine\n\
+                      with AND.";
+        Alert::new("Search Syntax")
+            .message("The search field accepts the same filters as the terminal tool.")
+            .informative(syntax)
+            .button(AlertButton::new("ok", "OK").role(AlertRole::Default))
+            .window_title("mbox")
+            .run_modal(window, cx);
     }
 
     fn table_event(&mut self, event: &TableEvent, cx: &mut Context<Self>) {
@@ -1467,7 +1961,15 @@ impl AppView {
                     cx,
                 );
             });
-        let content = self.workspace(window, cx);
+        let search = self.search_row(cx);
+        let workspace = self.workspace(window, cx);
+        let content = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(search)
+            .child(div().flex_1().min_h(px(0.)).child(workspace))
+            .into_any_element();
         let sidebar_content = self.sidebar_element();
         Shell::new(
             "mbox-shell",

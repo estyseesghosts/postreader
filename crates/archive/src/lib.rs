@@ -50,6 +50,8 @@ pub use progress::JobKind;
 pub use progress::NoProgress;
 pub use progress::Progress;
 pub use progress::ProgressSink;
+pub use query::query_needs_body_scan;
+pub use query::query_problems;
 pub use row::Direction;
 pub use row::Row;
 pub use row::SortKey;
