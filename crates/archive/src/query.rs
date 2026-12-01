@@ -1,0 +1,632 @@
+//! Paged query execution.
+//!
+//! The query string is parsed and evaluated by mboxShell's own code. This
+//! module only decides which messages to feed it, in which order the answers
+//! are published, and how progress and cancellation are reported. It never
+//! translates a search into a substring query over stored strings.
+
+use std::path::Path;
+use std::time::Duration;
+use std::time::Instant;
+
+use mboxshell::model::mail::MailEntry;
+use mboxshell::search::fulltext;
+use mboxshell::search::metadata;
+use mboxshell::search::needs_body_scan;
+use mboxshell::search::query::parse_query;
+use mboxshell::search::query::SearchQuery;
+use mboxshell::store::reader::MboxStore;
+use redb::Database;
+use redb::ReadableDatabase;
+use redb::ReadableMultimapTable;
+use redb::ReadableTable;
+use redb::ReadableTableMetadata;
+use redb::Table;
+
+use crate::error::ArchiveError;
+use crate::error::Result;
+use crate::progress::JobKind;
+use crate::progress::Progress;
+use crate::progress::ProgressSink;
+use crate::row::Direction;
+use crate::row::SortKey;
+use crate::row::ViewInfo;
+use crate::row::ViewSpec;
+use crate::schema;
+use crate::schema::StoredRow;
+use crate::schema::StoredView;
+use crate::schema::StoredViewRow;
+use crate::CancelToken;
+
+/// Messages read per scan batch.
+const SCAN_BATCH: u64 = 256;
+
+/// Largest message a body scan will decode. Larger messages make the result
+/// explicitly incomplete instead of allocating an unbounded body.
+pub const SEARCH_TEXT_BUDGET: u64 = 16 * 1024 * 1024;
+
+/// Most messages a threaded view will hold while grouping. The upstream JWZ
+/// algorithm keeps its containers in memory; past this the archive stays in
+/// flat mode with an explicit message.
+pub const MAX_THREAD_MESSAGES: u64 = 50_000;
+
+/// Build and publish one view.
+pub fn build_view(
+    database: &Database,
+    source: &Path,
+    spec: &ViewSpec,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<ViewInfo> {
+    let parsed = parse_query(&spec.query);
+    if !parsed.invalid.is_empty() {
+        return Err(ArchiveError::Query(parsed.invalid.clone()));
+    }
+    let view_id = allocate_view_id(database)?;
+
+    let outcome = (|| -> Result<(u64, bool)> {
+        let filtered = !parsed.is_empty() || spec.label.is_some() || spec.within.is_some();
+        let (matched, mut truncated) = if filtered {
+            scan_matches(database, source, spec, &parsed, progress, cancel)?
+        } else {
+            (0, false)
+        };
+        let total = if spec.threaded {
+            build_threaded(
+                database, view_id, spec, &parsed, filtered, matched, progress, cancel,
+            )?
+        } else {
+            build_flat(database, view_id, spec, filtered, progress, cancel)?
+        };
+        truncated |= total.truncated;
+        Ok((total.count, truncated))
+    })();
+
+    let (total, truncated) = match outcome {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = delete_view(database, view_id);
+            return Err(error);
+        }
+    };
+
+    let transaction = database.begin_write()?;
+    {
+        let mut views = transaction.open_table(schema::VIEWS)?;
+        let stored = StoredView {
+            query: spec.query.clone(),
+            label: spec.label.clone(),
+            sort: spec.sort,
+            direction: spec.direction,
+            threaded: spec.threaded,
+            total,
+            complete: true,
+            truncated,
+            within: spec.within,
+        };
+        let bytes = postcard::to_allocvec(&stored).map_err(|error| {
+            ArchiveError::Unsupported(format!("cannot encode view metadata: {error}"))
+        })?;
+        views.insert(view_id, bytes.as_slice())?;
+    }
+    transaction.commit()?;
+
+    Ok(ViewInfo {
+        id: view_id,
+        spec: spec.clone(),
+        total,
+        complete: true,
+        truncated,
+    })
+}
+
+/// Result of writing the rows of a view.
+struct BuiltView {
+    count: u64,
+    truncated: bool,
+}
+
+/// Populate a flat view from the precomputed order indexes.
+fn build_flat(
+    database: &Database,
+    view_id: u64,
+    spec: &ViewSpec,
+    filtered: bool,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<BuiltView> {
+    if filtered {
+        build_sorted_selection(database, view_id, spec, progress, cancel)
+    } else {
+        build_indexed_view(
+            database,
+            view_id,
+            spec.sort,
+            spec.direction,
+            progress,
+            cancel,
+        )
+    }
+}
+
+/// Write every message in the chosen precomputed order.
+fn build_indexed_view(
+    database: &Database,
+    view_id: u64,
+    sort: SortKey,
+    direction: Direction,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<BuiltView> {
+    let transaction = database.begin_write()?;
+    let mut count = 0u64;
+    {
+        let mut rows = transaction.open_table(schema::VIEW_ROWS)?;
+        let mut visit = |sequence: u64| -> Result<()> {
+            if cancel.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+            write_view_row(&mut rows, view_id, count, sequence, None)?;
+            count += 1;
+            Ok(())
+        };
+        let reverse = direction == Direction::Descending;
+        match sort {
+            SortKey::Date => {
+                let table = transaction.open_multimap_table(schema::BY_DATE)?;
+                walk_multimap(&table, reverse, &mut visit)?;
+            }
+            SortKey::Size => {
+                let table = transaction.open_multimap_table(schema::BY_SIZE)?;
+                walk_multimap(&table, reverse, &mut visit)?;
+            }
+            SortKey::From => {
+                let table = transaction.open_multimap_table(schema::BY_FROM)?;
+                walk_multimap(&table, reverse, &mut visit)?;
+            }
+            SortKey::Subject => {
+                let table = transaction.open_multimap_table(schema::BY_SUBJECT)?;
+                walk_multimap(&table, reverse, &mut visit)?;
+            }
+        }
+        drop(visit);
+    }
+    transaction.commit()?;
+    progress.report(Progress::determinate(
+        JobKind::Searching,
+        count,
+        count,
+        count,
+    ));
+    Ok(BuiltView {
+        count,
+        truncated: false,
+    })
+}
+
+/// Write only selected messages, ordered by the requested typed key.
+fn build_sorted_selection(
+    database: &Database,
+    view_id: u64,
+    spec: &ViewSpec,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<BuiltView> {
+    let transaction = database.begin_write()?;
+    let count;
+    {
+        let selected = transaction.open_table(schema::SELECTED)?;
+        let messages = transaction.open_table(schema::MESSAGES)?;
+        let mut scratch = transaction.open_table(schema::SORT_SCRATCH)?;
+        scratch.retain(|_, ()| false)?;
+
+        for item in selected.iter()? {
+            if cancel.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+            let (key, _) = item?;
+            let sequence = key.value();
+            let Some(guard) = messages.get(sequence)? else {
+                continue;
+            };
+            let row: StoredRow = postcard::from_bytes(guard.value()).map_err(|error| {
+                ArchiveError::Unsupported(format!(
+                    "message {sequence} row cannot be decoded: {error}"
+                ))
+            })?;
+            let sort_key = schema::sort_key(spec.sort, &row);
+            scratch.insert((sort_key.as_slice(), sequence), ())?;
+        }
+    }
+
+    {
+        let scratch = transaction.open_table(schema::SORT_SCRATCH)?;
+        let mut rows = transaction.open_table(schema::VIEW_ROWS)?;
+        let reverse = spec.direction == Direction::Descending;
+        let mut ordinal = 0u64;
+        if reverse {
+            for item in scratch.iter()?.rev() {
+                let (key, _) = item?;
+                if cancel.is_cancelled() {
+                    return Err(ArchiveError::Cancelled);
+                }
+                write_view_row(&mut rows, view_id, ordinal, key.value().1, None)?;
+                ordinal += 1;
+            }
+        } else {
+            for item in scratch.iter()? {
+                let (key, _) = item?;
+                if cancel.is_cancelled() {
+                    return Err(ArchiveError::Cancelled);
+                }
+                write_view_row(&mut rows, view_id, ordinal, key.value().1, None)?;
+                ordinal += 1;
+            }
+        }
+        count = ordinal;
+    }
+
+    {
+        let mut selected = transaction.open_table(schema::SELECTED)?;
+        selected.retain(|_, ()| false)?;
+        let mut scratch = transaction.open_table(schema::SORT_SCRATCH)?;
+        scratch.retain(|_, ()| false)?;
+    }
+
+    transaction.commit()?;
+    progress.report(Progress::determinate(
+        JobKind::Searching,
+        count,
+        count,
+        count,
+    ));
+    Ok(BuiltView {
+        count,
+        truncated: false,
+    })
+}
+
+/// Build a threaded view using the upstream JWZ algorithm.
+#[allow(clippy::too_many_arguments)]
+fn build_threaded(
+    database: &Database,
+    view_id: u64,
+    spec: &ViewSpec,
+    _parsed: &SearchQuery,
+    filtered: bool,
+    matched: u64,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<BuiltView> {
+    let candidates = if filtered {
+        matched
+    } else {
+        database.begin_read()?.open_table(schema::MESSAGES)?.len()?
+    };
+    if candidates > MAX_THREAD_MESSAGES {
+        return Err(ArchiveError::Limit(format!(
+            "This result has {candidates} messages. Threading would need more memory \
+             than the viewer's budget; the archive stays in flat view. Narrow the \
+             search to thread it."
+        )));
+    }
+
+    let mut entries: Vec<MailEntry> = Vec::with_capacity(usize::try_from(candidates).unwrap_or(0));
+    {
+        let transaction = database.begin_read()?;
+        let entries_table = transaction.open_table(schema::ENTRIES)?;
+        if filtered {
+            let selected = transaction.open_table(schema::SELECTED)?;
+            for item in selected.iter()? {
+                if cancel.is_cancelled() {
+                    return Err(ArchiveError::Cancelled);
+                }
+                let (key, _) = item?;
+                let Some(value) = entries_table.get(key.value())? else {
+                    continue;
+                };
+                entries.push(decode_entry(value.value(), key.value())?);
+            }
+        } else {
+            for item in entries_table.iter()? {
+                if cancel.is_cancelled() {
+                    return Err(ArchiveError::Cancelled);
+                }
+                let (key, value) = item?;
+                entries.push(decode_entry(value.value(), key.value())?);
+            }
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(ArchiveError::Cancelled);
+    }
+
+    let mut threads = mboxshell::threading::build_threads(&entries);
+    sort_threads(&mut threads, &entries, spec.sort, spec.direction);
+
+    let transaction = database.begin_write()?;
+    let mut count = 0u64;
+    {
+        let mut rows = transaction.open_table(schema::VIEW_ROWS)?;
+        for (thread_index, thread) in threads.iter().enumerate() {
+            let count_in_thread = u64::try_from(thread.total_count).unwrap_or(0);
+            let thread_count = u32::try_from(count_in_thread).unwrap_or(u32::MAX);
+            for (entry_index, depth) in &thread.nodes {
+                if cancel.is_cancelled() {
+                    return Err(ArchiveError::Cancelled);
+                }
+                let Some(entry) = entries.get(*entry_index) else {
+                    continue;
+                };
+                let thread_row = crate::row::ThreadRow {
+                    ordinal: u32::try_from(thread_index).unwrap_or(u32::MAX),
+                    depth: u16::try_from(*depth).unwrap_or(u16::MAX),
+                    count: thread_count,
+                };
+                write_view_row(&mut rows, view_id, count, entry.sequence, Some(thread_row))?;
+                count += 1;
+            }
+        }
+    }
+    transaction.commit()?;
+    progress.report(Progress::determinate(
+        JobKind::Threading,
+        count,
+        count,
+        count,
+    ));
+    Ok(BuiltView {
+        count,
+        truncated: false,
+    })
+}
+
+/// Scan the archive and record the matching sequences in `SELECTED`.
+fn scan_matches(
+    database: &Database,
+    source: &Path,
+    spec: &ViewSpec,
+    parsed: &SearchQuery,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<(u64, bool)> {
+    let transaction = database.begin_write()?;
+    let mut matched = 0u64;
+    let mut truncated = false;
+    {
+        let entries_table = transaction.open_table(schema::ENTRIES)?;
+        let mut selected = transaction.open_table(schema::SELECTED)?;
+        selected.retain(|_, ()| false)?;
+
+        let parent_rows = match spec.within {
+            Some(_) => Some(transaction.open_table(schema::VIEW_ROWS)?),
+            None => None,
+        };
+
+        let mut store: Option<MboxStore> = None;
+        let needs_body = needs_body_scan(parsed);
+        let mut cursor = 0u64;
+        let mut scanned = 0u64;
+        let mut last_report = Instant::now() - Duration::from_secs(1);
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+            let mut batch: Vec<MailEntry> = Vec::new();
+            match (spec.within, parent_rows.as_ref()) {
+                (Some(parent), Some(rows)) => {
+                    for item in rows
+                        .range((parent, cursor)..(parent, u64::MAX))?
+                        .take(SCAN_BATCH as usize)
+                    {
+                        let (key, value) = item?;
+                        cursor = key.value().1.saturating_add(1);
+                        let stored: StoredViewRow =
+                            postcard::from_bytes(value.value()).map_err(|error| {
+                                ArchiveError::Unsupported(format!(
+                                    "parent view row cannot be decoded: {error}"
+                                ))
+                            })?;
+                        if let Some(entry) = entries_table.get(stored.sequence)? {
+                            batch.push(decode_entry(entry.value(), stored.sequence)?);
+                        }
+                    }
+                }
+                _ => {
+                    for item in entries_table.range(cursor..)?.take(SCAN_BATCH as usize) {
+                        let (key, value) = item?;
+                        cursor = key.value().saturating_add(1);
+                        batch.push(decode_entry(value.value(), key.value())?);
+                    }
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+
+            let candidates = if parsed.is_empty() {
+                (0..batch.len()).collect::<Vec<_>>()
+            } else if needs_body {
+                metadata::search_metadata_candidates(&batch, parsed)
+            } else {
+                metadata::search_metadata(&batch, parsed)
+            };
+
+            if needs_body && !candidates.is_empty() && store.is_none() {
+                store = Some(MboxStore::open(source)?);
+            }
+            for position in candidates {
+                let entry = &batch[position];
+                if !label_matches(entry, spec.label.as_deref()) {
+                    continue;
+                }
+                let keep = if needs_body {
+                    if entry.length > SEARCH_TEXT_BUDGET {
+                        truncated = true;
+                        false
+                    } else {
+                        let Some(store) = store.as_mut() else {
+                            return Err(ArchiveError::Unsupported(
+                                "the mailbox could not be opened for full-text search".to_string(),
+                            ));
+                        };
+                        match fulltext::entry_matches_body(store, entry, parsed) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                tracing::warn!(
+                                    sequence = entry.sequence,
+                                    %error,
+                                    "body scan skipped a message"
+                                );
+                                truncated = true;
+                                false
+                            }
+                        }
+                    }
+                } else {
+                    true
+                };
+                if keep {
+                    selected.insert(entry.sequence, ())?;
+                    matched += 1;
+                }
+            }
+
+            scanned += batch.len() as u64;
+            if last_report.elapsed() >= Duration::from_millis(100) {
+                progress.report(Progress::indeterminate(
+                    JobKind::Searching,
+                    scanned,
+                    matched,
+                ));
+                last_report = Instant::now();
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok((matched, truncated))
+}
+
+/// Iterate a multimap in key order, visiting every sequence.
+fn walk_multimap<K>(
+    table: &redb::MultimapTable<'_, K, u64>,
+    reverse: bool,
+    visit: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<()>
+where
+    K: redb::Key + 'static,
+{
+    if reverse {
+        for item in table.iter()?.rev() {
+            let (_, values) = item?;
+            for value in values {
+                visit(value?.value())?;
+            }
+        }
+    } else {
+        for item in table.iter()? {
+            let (_, values) = item?;
+            for value in values {
+                visit(value?.value())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_view_row(
+    rows: &mut Table<'_, (u64, u64), &[u8]>,
+    view_id: u64,
+    ordinal: u64,
+    sequence: u64,
+    thread: Option<crate::row::ThreadRow>,
+) -> Result<()> {
+    let row = StoredViewRow { sequence, thread };
+    let bytes = postcard::to_allocvec(&row)
+        .map_err(|error| ArchiveError::Unsupported(format!("cannot encode view row: {error}")))?;
+    rows.insert((view_id, ordinal), bytes.as_slice())?;
+    Ok(())
+}
+
+fn decode_entry(bytes: &[u8], sequence: u64) -> Result<MailEntry> {
+    let entry: MailEntry = postcard::from_bytes(bytes).map_err(|error| {
+        ArchiveError::Unsupported(format!("message {sequence} cannot be decoded: {error}"))
+    })?;
+    Ok(entry)
+}
+
+fn allocate_view_id(database: &Database) -> Result<u64> {
+    let transaction = database.begin_write()?;
+    let id;
+    {
+        let mut meta = transaction.open_table(schema::META)?;
+        let current = meta
+            .get("next_view")?
+            .and_then(|value| value.value().parse::<u64>().ok())
+            .unwrap_or(1);
+        id = current;
+        meta.insert("next_view", (current + 1).to_string().as_str())?;
+    }
+    transaction.commit()?;
+    Ok(id)
+}
+
+/// Remove a partially built view and its rows, ignoring cleanup failures.
+fn delete_view(database: &Database, view_id: u64) -> Result<()> {
+    let transaction = database.begin_write()?;
+    {
+        let mut rows = transaction.open_table(schema::VIEW_ROWS)?;
+        rows.retain_in((view_id, 0)..(view_id, u64::MAX), |_, _| false)?;
+        let mut views = transaction.open_table(schema::VIEWS)?;
+        views.remove(view_id)?;
+        let mut selected = transaction.open_table(schema::SELECTED)?;
+        selected.retain(|_, ()| false)?;
+        let mut scratch = transaction.open_table(schema::SORT_SCRATCH)?;
+        scratch.retain(|_, ()| false)?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Order threads by the chosen column, keeping the upstream order for dates.
+fn sort_threads(
+    threads: &mut [mboxshell::threading::Thread],
+    entries: &[MailEntry],
+    sort: SortKey,
+    direction: Direction,
+) {
+    if sort == SortKey::Date {
+        if direction == Direction::Ascending {
+            threads.reverse();
+        }
+        return;
+    }
+    let key = |thread: &mboxshell::threading::Thread| -> String {
+        let root = thread
+            .nodes
+            .first()
+            .and_then(|(index, _)| entries.get(*index));
+        match (sort, root) {
+            (SortKey::From, Some(entry)) => entry.from.display().to_lowercase(),
+            (SortKey::Subject, Some(entry)) => entry.subject.to_lowercase(),
+            (SortKey::Size, Some(entry)) => format!("{:020}", entry.length),
+            _ => String::new(),
+        }
+    };
+    threads.sort_by(|a, b| {
+        let ordering = key(a).cmp(&key(b));
+        match direction {
+            Direction::Ascending => ordering,
+            Direction::Descending => ordering.reverse(),
+        }
+        .then_with(|| a.nodes.first().cmp(&b.nodes.first()))
+    });
+}
+
+fn label_matches(entry: &MailEntry, label: Option<&str>) -> bool {
+    match label {
+        Some(label) => entry.labels.iter().any(|value| value == label),
+        None => true,
+    }
+}

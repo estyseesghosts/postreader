@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: Format, Clippy, tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out the viewer
+        uses: actions/checkout@v4
+        with:
+          path: postreader/postreader
+
+      - name: Check out the mboxShell fork
+        uses: actions/checkout@v4
+        with:
+          repository: estyseesghosts/mboxshell
+          ref: 3abe7dcd5ce72614c88b16da64eb3a7f63c3c7cd
+          path: postreader/mboxshell
+
+      - name: Apply the headless backend patch
+        run: git apply --verbose postreader/postreader/vendor/mboxshell-headless.patch
+        working-directory: postreader/mboxshell
+
+      - name: Check out Silvestris
+        uses: actions/checkout@v4
+        with:
+          repository: estyseesghosts/silvestris
+          ref: dfeb3cde2844a7639de5c0605345c364da9658ca
+          path: silvestris-fidelity-main
+
+      - name: Apply the paged table patch
+        run: git apply --verbose postreader/postreader/vendor/silvestris-paged-table.patch
+        working-directory: silvestris-fidelity-main
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: postreader/postreader
+
+      - name: Format
+        run: cargo fmt --all -- --check
+        working-directory: postreader/postreader
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+        working-directory: postreader/postreader
+
+      - name: Tests
+        run: cargo test --workspace
+        working-directory: postreader/postreader
+
+      - name: Headless dependency check
+        run: sh scripts/check-headless.sh
+        working-directory: postreader/postreader
+
+      - name: Release build
+        run: cargo build --release -p mbox-desktop
+        working-directory: postreader/postreader
+
+      - name: Upstream mboxShell still builds with defaults
+        run: cargo test --quiet
+        working-directory: postreader/mboxshell

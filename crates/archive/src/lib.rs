@@ -1,0 +1,40 @@
+//! Headless archive operations for the MBOX desktop reader.
+//!
+//! The crate owns everything that touches an archive on disk: the persistent
+//! index, source validation, bounded message reads, paged search, sorting,
+//! threads, statistics and export jobs. It has no GUI dependency, so the same
+//! code backs the window, the tests and the benchmark harness.
+
+#![forbid(unsafe_code)]
+
+pub mod builder;
+pub mod error;
+pub mod fingerprint;
+pub mod identity;
+pub mod index;
+pub mod preview;
+pub mod progress;
+pub mod query;
+pub mod row;
+pub mod schema;
+pub mod stats;
+
+pub use builder::IndexOptions;
+pub use error::ArchiveError;
+pub use error::Result;
+pub use identity::ArchiveId;
+pub use identity::MessageId;
+pub use identity::Revision;
+pub use index::ArchiveIndex;
+pub use progress::CancelToken;
+pub use progress::JobKind;
+pub use progress::NoProgress;
+pub use progress::Progress;
+pub use progress::ProgressSink;
+pub use row::Direction;
+pub use row::Row;
+pub use row::SortKey;
+pub use row::ViewInfo;
+pub use row::ViewKind;
+pub use row::ViewSpec;
+pub use stats::ArchiveStats;

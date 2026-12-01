@@ -1,0 +1,101 @@
+# Architecture
+
+This document records the boundaries and the reasons for them. It is not a
+line-by-line map of the source; the crates and rustdoc cover that.
+
+## Crates
+
+```text
+archive ──> mboxshell backend (parser, MIME, search grammar, exporters)
+   ^
+   │  owned DTOs only
+viewer
+   ^
+   │
+desktop ──> Silvestris ──> GPUI
+```
+
+`archive` is headless and testable without a display. `viewer` turns archive
+rows and previews into display strings and owns the interaction state machine.
+`desktop` composes Silvestris windows and views and owns nothing the other two
+could not test.
+
+No crate re-implements the MBOX parser or the query language. The fork's
+parser remains the single scanner; the desktop index is derived from it.
+
+## Why the disk index exists
+
+mboxShell's `MailEntry` is about 1.3 KB per message. A million-message archive
+therefore costs over a gigabyte before the UI exists, and `build_index` returns
+the whole `Vec<MailEntry>`. Rendering virtualization does not fix that: the
+collection is still resident.
+
+The desktop path stores one row per message in SQLite under the application's
+cache directory. Bodies and attachment bytes are never indexed. A page read
+returns 128–256 projected rows; the full lossless `MailEntry` is a blob that is
+decoded only when a caller needs every field.
+
+The source is opened read-only. A cache is valid only when the file's size,
+nanosecond modification time and a SHA-256 prefix fingerprint match the values
+recorded at build time, and when the schema version matches. Invalid, stale or
+truncated caches are rebuilt; they are never trusted because they came with an
+archive.
+
+## Worker model
+
+```text
+GPUI thread ── commands/progress──> worker service
+      ▲                                  │
+      └──────── owned DTOs ──────────────┘
+```
+
+One index/metadata lane and one reader lane; export and search jobs share a
+bounded background lane. All seeks, MIME parses, SQLite queries, exports and
+statistics run off the GPUI thread. The UI never joins a worker or takes a lock
+that is held during I/O.
+
+Every open has a generation. Every request carries the archive generation and
+a monotonically increasing revision; a result whose tags do not match the
+current state is dropped. Preview requests are latest-wins, and paging requests
+are coalesced.
+
+`MboxStore` contains `Rc` and mutable seek state, so it stays on its worker
+thread. The archive crate owns its own read helpers instead of sending it
+across threads.
+
+## Bounded data
+
+- Index build streams records in transactions of 512–2048 rows.
+- Paged reads materialize the active view's ordinal mapping in SQLite and fetch
+  by ordinal; no deep `OFFSET`, no all-row copy in the process.
+- Previews have an 8 MiB raw input budget and a 4 MiB decoded-text budget. The
+  retained preview cache is byte-weighted, 16 MiB by default.
+- Raw source display pages over the file; it never allocates the whole message.
+- Full-text search reads and decodes one bounded message at a time and never
+  populates the preview cache.
+- Exports stream per message and report per-message failure.
+
+## Search
+
+The query string is parsed by mboxShell's `parse_query`; no SQL translation is
+attempted. Paged execution feeds bounded batches of decoded entries through
+mboxShell's own metadata predicate and, when `needs_body_scan` says so, its
+full-text check. This keeps OR/NOT precedence, unicode folding, date boundaries
+and free-text semantics identical by construction. SQL is used only to narrow
+cheap filters and to order rows; it never decides a text match.
+
+## Reads and truncation
+
+A message over the raw budget is decoded from its head with an explicit
+truncated status. Attachment lists from a truncated parse are labelled
+incomplete. A search that skips unread bytes reports an incomplete result
+rather than a complete no-match. Complete raw and EML export still copies the
+message by checked range.
+
+## UI
+
+The window is a Silvestris `WindowFrame` with a toolbar, a source list for
+labels, a paged message table and a reader. The table talks to a paged row
+source: cache miss draws a stable placeholder and requests a range outside
+render. Selection identity is the message identity (archive generation plus
+sequence), never the viewport ordinal.

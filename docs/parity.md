@@ -1,0 +1,79 @@
+# Parity checklist
+
+Keyed to the audited mboxShell 1.4.2 source (`src/main.rs`, `src/tui/app.rs`,
+`src/tui/event.rs`), not to its older manual.
+
+Status values: **done**, **partial**, **excluded** (with a reason), and
+**pending**. A capability is done only when a GUI route exists and its
+semantics come from the upstream backend, not from an approximation.
+
+## Open and indexing
+
+| Upstream | Source | Desktop route | Status |
+|---|---|---|---|
+| `open FILE` | `main.rs` `Open` | File → Open, Ctrl+O, drag-open, command-line path | pending |
+| `index FILE [--force]` | `main.rs` `Index` | implicit on open; Tools → Rebuild Index | pending |
+| index cache validation | `index/builder.rs` | own cache index with source fingerprint; legacy sidecars ignored | done |
+| cancel indexing | `build_index_cancelable` | Cancel in the opening progress area | pending |
+| empty file vs invalid MBOX | `index/builder.rs` | distinct alert text | pending |
+
+## Browsing
+
+| Upstream | Source | Desktop route | Status |
+|---|---|---|---|
+| message list | `tui/app.rs` | paged table: attachment, From, Subject, Date, Size; optional To/labels | pending |
+| layouts horizontal/vertical/list-only | `app.rs` layouts | View menu and persisted preference | pending |
+| label sidebar | `app.rs` labels | source list with index counts | pending |
+| sort by date/from/subject/size | `app.rs` sort fields | column headers and View → Sort | pending |
+| threads | `tui/threading.rs` | Threaded View toggle | pending |
+| marked messages | `app.rs` marked set | Mark/Unmark, View Marks, Export Marked | pending |
+| full headers | `tui/widgets/mail_view.rs` | reader Full Headers mode | pending |
+| raw source | `mail_view.rs` | reader Raw Source mode, paged | pending |
+| in-body search | `mail_view.rs` | reader Find Next/Previous with match count | pending |
+| attachment list and popup | `attachment_popup.rs` | reader attachment section | pending |
+
+## Search
+
+| Upstream | Source | Desktop route | Status |
+|---|---|---|---|
+| query grammar | `search/query.rs` | search field, syntax help and filter sheet | done (parsed by upstream) |
+| metadata matching | `search/metadata.rs` | paged metadata predicate | pending |
+| full-text, `body:`, `filename:` | `search/fulltext.rs` | bounded paged body scan with cancellation | pending |
+| free text searches body and metadata | `search/mod.rs` | same upstream predicate | pending |
+| invalid filter reporting | `SearchQuery::invalid` | inline error, query not run | pending |
+| search history | `app.rs` session history | session-local bounded menu | pending |
+
+## Export
+
+| Upstream | Source | Desktop route | Status |
+|---|---|---|---|
+| EML single/multiple, `--qp` | `export/eml.rs` | Export sheet → EML, Save As | pending |
+| CSV, separator, File column | `export/csv.rs` | Export sheet → CSV | pending |
+| TXT | `export/text.rs` | Export sheet → TXT | pending |
+| HTML sanitized/raw/remote/inline | `export/html.rs` | Export sheet → HTML with warned options | pending |
+| MBOX selection | `export/mbox.rs` | Export sheet → MBOX file | pending |
+| Maildir | `export/maildir.rs` | Export sheet → Maildir directory | pending |
+| attachments, date/sequence naming | `export/attachment.rs` | Save Attachment(s), Tools → Extract Attachments | pending |
+| merge inputs, dedup, source header | `export/mbox.rs` | Tools → Merge Mailboxes | pending |
+| marked/filtered/all scopes | `main.rs` `--query` | frozen scope count in the sheet | pending |
+
+## Tools and configuration
+
+| Upstream | Source | Desktop route | Status |
+|---|---|---|---|
+| `stats [--json]` | `main.rs` `Stats` | Tools → Archive Information, export JSON/CSV | pending |
+| `config path/show/defaults` | `main.rs` `Config` | Preferences and Help → Diagnostics | pending |
+| layout/theme/sort/date/cache options | `config.rs` | GUI preferences (separate file from CLI) | pending |
+| completions, manpage | `main.rs` | excluded: terminal tooling, not an archive feature | excluded |
+| JSON stdout for search/stats | `main.rs` | excluded: replaced by the GUI and statistics export | excluded |
+
+## Deliberate differences
+
+- No terminal keybindings. Shortcuts follow platform conventions and the
+  Silvestris command system.
+- No body or subject text in production logs.
+- The legacy binary sidecar is never read by the desktop path; the cache is
+  app-owned, tagged with this application's schema and validated against the
+  source fingerprint.
+- A truncated MIME preview can have an incomplete attachment list. The UI says
+  so, and full raw/EML export remains available.
