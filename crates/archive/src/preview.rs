@@ -199,7 +199,13 @@ pub fn read_preview(index: &ArchiveIndex, sequence: u64, options: ReadOptions) -
     let raw_truncated = raw_wanted < entry.length;
     let (raw, _) = read_range(source, entry.offset, raw_wanted)?;
 
-    let (from, to, cc, bcc, reply_to) = address_fields(&headers);
+    let AddressFields {
+        from,
+        to,
+        cc,
+        bcc,
+        reply_to,
+    } = address_fields(&headers);
     let date_raw = first_header(&headers, "date");
     let date = date_raw.as_deref().and_then(parse_date);
 
@@ -431,22 +437,23 @@ fn addresses(fields: &[HeaderField], name: &str) -> Vec<AddressView> {
     result
 }
 
-fn address_fields(
-    fields: &[HeaderField],
-) -> (
-    Vec<AddressView>,
-    Vec<AddressView>,
-    Vec<AddressView>,
-    Vec<AddressView>,
-    Vec<AddressView>,
-) {
-    (
-        addresses(fields, "from"),
-        addresses(fields, "to"),
-        addresses(fields, "cc"),
-        addresses(fields, "bcc"),
-        addresses(fields, "reply-to"),
-    )
+/// Address columns of one message.
+struct AddressFields {
+    from: Vec<AddressView>,
+    to: Vec<AddressView>,
+    cc: Vec<AddressView>,
+    bcc: Vec<AddressView>,
+    reply_to: Vec<AddressView>,
+}
+
+fn address_fields(fields: &[HeaderField]) -> AddressFields {
+    AddressFields {
+        from: addresses(fields, "from"),
+        to: addresses(fields, "to"),
+        cc: addresses(fields, "cc"),
+        bcc: addresses(fields, "bcc"),
+        reply_to: addresses(fields, "reply-to"),
+    }
 }
 
 /// Cut text to `budget` bytes on a character boundary.

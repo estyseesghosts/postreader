@@ -189,7 +189,6 @@ fn build_indexed_view(
                 walk_multimap(&table, reverse, &mut visit)?;
             }
         }
-        drop(visit);
     }
     transaction.commit()?;
     progress.report(Progress::determinate(

@@ -36,7 +36,7 @@ impl SortKey {
     }
 
     /// Parse the identifier, returning `None` for an unknown value.
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn from_identifier(value: &str) -> Option<Self> {
         match value {
             "date" => Some(Self::Date),
             "from" => Some(Self::From),
@@ -66,7 +66,7 @@ impl Direction {
     }
 
     /// Parse the identifier.
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn from_identifier(value: &str) -> Option<Self> {
         match value {
             "asc" => Some(Self::Ascending),
             "desc" => Some(Self::Descending),

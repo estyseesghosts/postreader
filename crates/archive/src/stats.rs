@@ -10,7 +10,6 @@ use chrono::DateTime;
 use chrono::Utc;
 use redb::ReadableDatabase;
 use redb::ReadableMultimapTable;
-use redb::ReadableTable;
 use serde::Serialize;
 use serde::Serializer;
 
