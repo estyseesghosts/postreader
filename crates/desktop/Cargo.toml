@@ -12,13 +12,19 @@ description = "Silvestris desktop reader for MBOX archives"
 name = "mbox-desktop"
 path = "src/main.rs"
 
+[lib]
+name = "mbox_desktop"
+path = "src/lib.rs"
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+dirs.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 mbox-archive = { path = "../archive" }
 mbox-viewer = { path = "../viewer" }
+serde.workspace = true
 silvestris.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -28,3 +34,7 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "6b720973
     "wayland",
     "x11",
 ] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

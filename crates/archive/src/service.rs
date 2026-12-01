@@ -131,6 +131,13 @@ pub enum ServiceEvent {
         /// The published view.
         view: ViewInfo,
     },
+    /// The labels recorded in the archive and how many messages carry each.
+    Labels {
+        /// Request that produced it.
+        tag: RequestTag,
+        /// Label names with counts, in the index's order.
+        labels: Vec<(String, u64)>,
+    },
     /// One page of a view.
     Page {
         /// Request that produced it.
@@ -199,6 +206,7 @@ impl ServiceEvent {
             Self::Opened(info) => Some(info.generation),
             Self::OpenFailed { generation, .. } | Self::Closed { generation } => Some(*generation),
             Self::ViewBuilt { tag, .. }
+            | Self::Labels { tag, .. }
             | Self::Page { tag, .. }
             | Self::Preview { tag, .. }
             | Self::RawPage { tag, .. }
@@ -431,6 +439,7 @@ impl SessionState {
             }
             ServiceEvent::Progress { tag, .. } => self.generation() == Some(tag.generation),
             ServiceEvent::ViewBuilt { tag, .. }
+            | ServiceEvent::Labels { tag, .. }
             | ServiceEvent::Exported { tag, .. }
             | ServiceEvent::Statistics { tag, .. }
             | ServiceEvent::RequestFailed { tag, .. } => self.accepts_tag(*tag),
@@ -507,6 +516,11 @@ impl ServiceHandle {
     /// Build a view (search, sort or thread projection).
     pub fn build_view(&self, tag: RequestTag, spec: ViewSpec) -> Submit {
         self.submit(&self.index, Command::BuildView { tag, spec })
+    }
+
+    /// List the archive's labels and their counts.
+    pub fn labels(&self, tag: RequestTag) -> Submit {
+        self.submit(&self.reader, Command::Labels { tag })
     }
 
     /// Ask for one page of a view.
@@ -753,6 +767,9 @@ enum Command {
         tag: RequestTag,
         spec: ViewSpec,
     },
+    Labels {
+        tag: RequestTag,
+    },
     Page {
         tag: RequestTag,
         view: u64,
@@ -939,6 +956,18 @@ fn reader_lane(
                     .is_some_and(|(current, _)| *current == generation)
                 {
                     open = None;
+                }
+            }
+            Command::Labels { tag } => {
+                let Some(reader) = reader_for(&open, tag, &events, &unavailable) else {
+                    continue;
+                };
+                let event = match reader.label_counts() {
+                    Ok(labels) => ServiceEvent::Labels { tag, labels },
+                    Err(error) => ServiceEvent::RequestFailed { tag, error },
+                };
+                if events.send(event).is_err() {
+                    return;
                 }
             }
             Command::Page {

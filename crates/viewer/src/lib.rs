@@ -7,4 +7,5 @@
 #![forbid(unsafe_code)]
 
 pub mod format;
+pub mod session;
 pub mod state;

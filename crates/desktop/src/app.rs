@@ -1,0 +1,1444 @@
+//! The reader window: archive lifecycle, navigation and the message table.
+//!
+//! The window never touches a mailbox or a database. [`ArchiveSession`] owns
+//! the worker lanes; this view maps their events onto Silvestris controls and
+//! gives the paged table a bounded row source.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::div;
+use gpui::point;
+use gpui::prelude::*;
+use gpui::px;
+use gpui::size;
+use gpui::AnyElement;
+use gpui::App;
+use gpui::Bounds;
+use gpui::Context;
+use gpui::Entity;
+use gpui::ExternalPaths;
+use gpui::FocusHandle;
+use gpui::SharedString;
+use gpui::Task;
+use gpui::Window;
+use mbox_archive::Direction;
+use mbox_archive::Lifecycle;
+use mbox_archive::Progress;
+use mbox_archive::Row;
+use mbox_archive::SortKey;
+use mbox_archive::ViewSpec;
+use mbox_viewer::format;
+use mbox_viewer::session::ArchiveSession;
+use mbox_viewer::session::SessionError;
+use mbox_viewer::session::SessionUpdate;
+use mbox_viewer::session::FIRST_PAGE;
+use mbox_viewer::session::PUMP_EVENTS;
+use silvestris::alert::Alert;
+use silvestris::alert::AlertButton;
+use silvestris::alert::AlertRole;
+use silvestris::chrome::open_window;
+use silvestris::chrome::window_options;
+use silvestris::chrome::WindowFrame;
+use silvestris::command::dispatch;
+use silvestris::command::CommandRegistry;
+use silvestris::command::CommandScope;
+use silvestris::controls::icon_text;
+use silvestris::controls::Button;
+use silvestris::controls::CellContext;
+use silvestris::controls::ColumnAlign;
+use silvestris::controls::ColumnStore;
+use silvestris::controls::ControlSize;
+use silvestris::controls::GridLines;
+use silvestris::controls::MemoryColumns;
+use silvestris::controls::PagedRows;
+use silvestris::controls::RowAccessory;
+use silvestris::controls::SortDirection;
+use silvestris::controls::SourceList;
+use silvestris::controls::SourceListEvent;
+use silvestris::controls::TableColumn;
+use silvestris::controls::TableEvent;
+use silvestris::controls::TableView;
+use silvestris::core::command::CommandDescriptor;
+use silvestris::core::command::CommandId;
+use silvestris::core::command::MenuEntry;
+use silvestris::core::layout::InspectorPreference;
+use silvestris::core::source_list::SourceNode;
+use silvestris::core::split::SplitDividerStyle;
+use silvestris::core::split::SplitOrientation;
+use silvestris::core::split::SplitPane;
+use silvestris::core::split::SplitState;
+use silvestris::file_panel::OpenPanel;
+use silvestris::file_panel::StdFsProvider;
+use silvestris::shell::Shell;
+use silvestris::split::SplitView;
+use silvestris::standard_menus::MenuBar;
+use silvestris::standard_menus::StandardMenus;
+use silvestris::standard_windows::AppMetadata;
+use silvestris::ActiveTheme;
+
+use crate::settings::LayoutMode;
+use crate::settings::Settings;
+
+/// Command context that owns the window's key bindings.
+pub const CONTEXT: &str = "MboxReader";
+
+/// Command ids the window registers itself.
+pub mod ids {
+    /// Standard File > Open.
+    pub const OPEN: &str = "file.open";
+    /// Standard File > Close.
+    pub const CLOSE: &str = "file.close";
+    /// Open the current archive again.
+    pub const REOPEN: &str = "archive.reopen";
+    /// Stop the running job.
+    pub const CANCEL: &str = "job.cancel";
+    /// Show or hide the source list.
+    pub const SIDEBAR: &str = "view.sidebar";
+    /// List above the reader.
+    pub const LAYOUT_HORIZONTAL: &str = "view.layout-horizontal";
+    /// List beside the reader.
+    pub const LAYOUT_VERTICAL: &str = "view.layout-vertical";
+    /// The list alone.
+    pub const LAYOUT_LIST: &str = "view.layout-list";
+    /// Prefix of the Open Recent commands.
+    pub const RECENT: &str = "file.recent.";
+    /// Standard Help.
+    pub const HELP: &str = "help.show";
+}
+
+/// Which result set the source list selected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Scope {
+    /// Every message in the archive.
+    All,
+    /// One Gmail label.
+    Label(String),
+}
+
+impl Scope {
+    fn id(&self) -> String {
+        match self {
+            Self::All => "all".into(),
+            Self::Label(label) => format!("label:{label}"),
+        }
+    }
+}
+
+/// Ordinal to message-sequence keys, bounded to the rows the table keeps.
+///
+/// The paged table's key function must be in-memory and instant, so loaded
+/// pages record their sequences here. An ordinal without a sequence gets a
+/// provisional key that the window resolves as soon as its page lands.
+#[derive(Default)]
+struct RowKeys {
+    sequences: BTreeMap<usize, u64>,
+}
+
+impl RowKeys {
+    /// Comfortably above the table's viewport, overscan and 4096-row cap.
+    const LIMIT: usize = 8192;
+
+    fn insert(&mut self, index: usize, sequence: u64) {
+        self.sequences.insert(index, sequence);
+    }
+
+    fn trim(&mut self, window: std::ops::Range<usize>) {
+        if self.sequences.len() <= Self::LIMIT {
+            return;
+        }
+        let low = window.start.saturating_sub(Self::LIMIT / 2);
+        let high = window.end.saturating_add(Self::LIMIT / 2);
+        self.sequences
+            .retain(|index, _| (low..high).contains(index));
+    }
+
+    fn clear(&mut self) {
+        self.sequences.clear();
+    }
+
+    /// The key the table compares and reports.
+    fn key(&self, index: usize) -> SharedString {
+        match self.sequences.get(&index) {
+            Some(sequence) => key_of(*sequence),
+            None => pending_key(index),
+        }
+    }
+
+    fn sequence_at(&self, index: usize) -> Option<u64> {
+        self.sequences.get(&index).copied()
+    }
+}
+
+/// The key of a loaded message: its source sequence.
+fn key_of(sequence: u64) -> SharedString {
+    sequence.to_string().into()
+}
+
+/// A key for a row whose page has not arrived.
+fn pending_key(index: usize) -> SharedString {
+    format!("pending:{index}").into()
+}
+
+/// Parse a key back into a sequence, if the row was loaded.
+fn sequence_of(key: &str) -> Option<u64> {
+    if key.starts_with("pending:") {
+        return None;
+    }
+    key.parse().ok()
+}
+
+fn pending_index(key: &str) -> Option<usize> {
+    key.strip_prefix("pending:")?.parse().ok()
+}
+
+/// The reader window's view.
+pub struct AppView {
+    session: ArchiveSession,
+    settings: Settings,
+    commands: Entity<CommandRegistry>,
+    menus: StandardMenus,
+    menu_bar: Entity<MenuBar>,
+    sources: Entity<SourceList>,
+    counts: Rc<RefCell<BTreeMap<String, usize>>>,
+    rows: Entity<PagedRows<Row>>,
+    table: Entity<TableView<Row>>,
+    keys: Rc<RefCell<RowKeys>>,
+    labels: Vec<(String, u64)>,
+    scope: Scope,
+    view_total: u64,
+    selected_count: usize,
+    sort: SortKey,
+    direction: Direction,
+    lead: Option<u64>,
+    status: SharedString,
+    last_error: Option<String>,
+    focus: FocusHandle,
+    pump: Task<()>,
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl AppView {
+    /// Build the window. The session is already started; `initial` is an
+    /// archive path from the command line, if any.
+    pub fn new(
+        window: &mut Window,
+        session: ArchiveSession,
+        settings: Settings,
+        initial: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let row_height = cx.theme().metrics.table_row_height;
+        let metadata = AppMetadata::new("mbox", env!("CARGO_PKG_VERSION"))
+            .copyright("An archive reader, not a mail client.");
+        let menus = StandardMenus::new("mbox")
+            .metadata(metadata)
+            .file_items(vec![MenuEntry::Command(CommandId::new(ids::REOPEN))])
+            .view(vec![
+                MenuEntry::Command(CommandId::new(ids::SIDEBAR)),
+                MenuEntry::Separator,
+                MenuEntry::Command(CommandId::new(ids::LAYOUT_HORIZONTAL)),
+                MenuEntry::Command(CommandId::new(ids::LAYOUT_VERTICAL)),
+                MenuEntry::Command(CommandId::new(ids::LAYOUT_LIST)),
+            ]);
+        let commands = cx.new(|_| CommandRegistry::default());
+        let models = menus.models(commands.read(cx), cx);
+        let menu_bar = cx.new(|cx| MenuBar::new(models, commands.clone(), window, cx));
+        let focus = cx.focus_handle();
+
+        let keys = Rc::new(RefCell::new(RowKeys::default()));
+        let key_source = keys.clone();
+        let rows = cx.new(|_| PagedRows::new(move |index| key_source.borrow().key(index)));
+        let table = {
+            let rows = rows.clone();
+            let store: Rc<dyn ColumnStore> = Rc::new(MemoryColumns::default());
+            cx.new(|cx| {
+                let mut table = TableView::paged(rows, message_columns(), cx);
+                table.set_autosave(store, "messages.list", cx);
+                table.set_fill_width(true, cx);
+                table.set_grid(GridLines::None, cx);
+                table.set_row_height(row_height, cx);
+                table
+            })
+        };
+
+        let counts: Rc<RefCell<BTreeMap<String, usize>>> = Rc::new(RefCell::new(BTreeMap::new()));
+        // The initial tree is one section with one unique row; `replace`
+        // rejects only duplicate or empty ids, which cannot occur here.
+        let sources = cx.new(|cx| {
+            SourceList::new(source_nodes(&[]), cx)
+                .expect("the initial source list has no duplicate row ids")
+        });
+        {
+            let badge_counts = counts.clone();
+            sources.update(cx, |list, cx| {
+                list.set_row_accessories(
+                    move |row| match badge_counts.borrow().get(row.id.as_str()) {
+                        Some(count) => vec![RowAccessory::badge(*count)],
+                        None => Vec::new(),
+                    },
+                    cx,
+                );
+            });
+        }
+
+        let mut view = Self {
+            session,
+            settings,
+            commands,
+            menus,
+            menu_bar,
+            sources,
+            counts,
+            rows,
+            table,
+            keys,
+            labels: Vec::new(),
+            scope: Scope::All,
+            view_total: 0,
+            selected_count: 0,
+            sort: SortKey::Date,
+            direction: Direction::Descending,
+            lead: None,
+            status: "No archive open".into(),
+            last_error: None,
+            focus,
+            pump: Task::ready(()),
+            _subscriptions: Vec::new(),
+        };
+        view.register_commands(window, cx);
+        view.start_pump(cx);
+        {
+            let list = view.sources.clone();
+            let subscription = cx.subscribe(&list, |view, _, event: &SourceListEvent, cx| {
+                view.source_event(event, cx);
+            });
+            view._subscriptions.push(subscription);
+        }
+        let table = view.table.clone();
+        let subscription = cx.subscribe(&table, |view, _, event: &TableEvent, cx| {
+            view.table_event(event, cx);
+        });
+        view._subscriptions.push(subscription);
+        view.sync_view_commands(cx);
+        if let Some(path) = initial {
+            view.open_archive(path, None, cx);
+        }
+        view
+    }
+
+    fn add_command(
+        registry: &mut CommandRegistry,
+        descriptor: CommandDescriptor,
+        handler: impl Fn(&CommandId, &mut Window, &mut App) + 'static,
+        cx: &mut Context<CommandRegistry>,
+    ) {
+        if let Err(error) = registry.register(descriptor, handler, cx) {
+            tracing::warn!("command was not registered: {error}");
+        }
+    }
+
+    fn register_commands(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let open = cx.listener(|view, _: &CommandId, window, cx| view.open_panel(window, cx));
+        let close = cx.listener(|view, _: &CommandId, window, cx| view.close_archive(window, cx));
+        let reopen = cx.listener(|view, _: &CommandId, window, cx| view.reopen(window, cx));
+        let cancel = cx.listener(|view, _: &CommandId, _, cx| {
+            view.session.cancel();
+            view.status = "Cancelling\u{2026}".into();
+            cx.notify();
+        });
+        let sidebar = cx.listener(|view, _: &CommandId, _, cx| view.toggle_sidebar(cx));
+        let horizontal =
+            cx.listener(|view, _: &CommandId, _, cx| view.set_layout(LayoutMode::Horizontal, cx));
+        let vertical =
+            cx.listener(|view, _: &CommandId, _, cx| view.set_layout(LayoutMode::Vertical, cx));
+        let list = cx.listener(|view, _: &CommandId, _, cx| view.set_layout(LayoutMode::List, cx));
+        let help = cx.listener(|view, _: &CommandId, window, cx| view.show_help(window, cx));
+        self.commands.update(cx, |registry, cx| {
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::OPEN, "Open").needs_input(),
+                open,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::CLOSE, "Close"),
+                close,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::REOPEN, "Reopen"),
+                reopen,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::CANCEL, "Cancel"),
+                cancel,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::toggle(ids::SIDEBAR, "Show Sidebar", true)
+                    .shortcut("secondary-b"),
+                sidebar,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::radio(
+                    ids::LAYOUT_HORIZONTAL,
+                    "List Above Reader",
+                    "layout",
+                    true,
+                ),
+                horizontal,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::radio(
+                    ids::LAYOUT_VERTICAL,
+                    "List Beside Reader",
+                    "layout",
+                    false,
+                ),
+                vertical,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::radio(ids::LAYOUT_LIST, "List Only", "layout", false),
+                list,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::HELP, "mbox Help").needs_input(),
+                help,
+                cx,
+            );
+        });
+        self.menus.install(&self.commands, cx);
+        self.sync_recent(cx);
+        match self.commands.read(cx).bindings(CONTEXT, cx) {
+            Ok(keys) => cx.bind_keys(keys),
+            Err(error) => tracing::warn!("key bindings were not installed: {error}"),
+        }
+    }
+
+    /// Drain one burst of worker events and apply it. The window does this
+    /// from its timer; tests and embedders may call it directly.
+    pub fn drain_once(&mut self, cx: &mut Context<Self>) -> usize {
+        let updates = self.session.pump(PUMP_EVENTS);
+        let count = updates.len();
+        for update in updates {
+            self.apply(update, cx);
+        }
+        count
+    }
+
+    /// Messages in the current view.
+    #[must_use]
+    pub fn message_count(&self) -> u64 {
+        self.view_total
+    }
+
+    /// Selected rows, as the status line counts them.
+    #[must_use]
+    pub fn selected_count(&self) -> usize {
+        self.selected_count
+    }
+
+    /// Poll the worker lanes. A frame drains a bounded burst; while idle the
+    /// interval is longer, so an open window does not spin.
+    fn start_pump(&mut self, cx: &mut Context<Self>) {
+        self.pump = cx.spawn(async move |this, cx| {
+            let mut idle = false;
+            loop {
+                let delay = if idle { 120 } else { 16 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+                let outcome = this.update(cx, |view, cx| view.drain_once(cx));
+                match outcome {
+                    Ok(count) => idle = count == 0,
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    fn apply(&mut self, update: SessionUpdate, cx: &mut Context<Self>) {
+        match update {
+            SessionUpdate::Opened(info) => {
+                self.keys.borrow_mut().clear();
+                self.labels.clear();
+                self.scope = Scope::All;
+                self.view_total = info.message_count;
+                self.sort = SortKey::Date;
+                self.direction = Direction::Descending;
+                self.lead = None;
+                self.selected_count = 0;
+                self.last_error = None;
+                self.rows.update(cx, |rows, cx| {
+                    rows.clear_selection();
+                    rows.set_shape(0, 0);
+                    cx.notify();
+                });
+                self.settings.note_recent(&info.source);
+                self.sync_recent(cx);
+                self.rebuild_sources(cx);
+                self.status = format!("Opening {}\u{2026}", display_name(&info.source)).into();
+                if let Err(error) = self.session.request_default_view() {
+                    self.report_session(error, cx);
+                }
+                if let Err(error) = self.session.request_labels() {
+                    self.report_session(error, cx);
+                }
+            }
+            SessionUpdate::OpenFailed(message) => {
+                self.last_error = Some(message);
+                self.status = "The archive could not be opened".into();
+            }
+            SessionUpdate::Closed => {
+                self.keys.borrow_mut().clear();
+                self.view_total = 0;
+                self.lead = None;
+                self.selected_count = 0;
+                self.labels.clear();
+                self.scope = Scope::All;
+                self.rows.update(cx, |rows, cx| {
+                    rows.clear_selection();
+                    rows.set_shape(0, 0);
+                    cx.notify();
+                });
+                self.rebuild_sources(cx);
+                self.status = "No archive open".into();
+            }
+            SessionUpdate::ViewBuilt(view) => {
+                let count = usize::try_from(view.total).unwrap_or(usize::MAX);
+                self.view_total = view.total;
+                self.keys.borrow_mut().clear();
+                self.rows.update(cx, |rows, cx| {
+                    rows.set_shape(view.id, count);
+                    cx.notify();
+                });
+                self.update_status(cx);
+                if let Err(error) = self.session.request_page(0, FIRST_PAGE) {
+                    self.report_session(error, cx);
+                }
+            }
+            SessionUpdate::Labels(labels) => {
+                self.labels = labels;
+                self.rebuild_sources(cx);
+            }
+            SessionUpdate::Page {
+                view,
+                offset,
+                total,
+                rows,
+            } => {
+                self.view_total = total;
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                {
+                    let mut keys = self.keys.borrow_mut();
+                    for (position, row) in rows.iter().enumerate() {
+                        keys.insert(start + position, row.id.sequence);
+                    }
+                    keys.trim(start..start.saturating_add(rows.len()));
+                }
+                let inserted = self.rows.update(cx, |model, cx| {
+                    let inserted = model.insert_page(view, start, rows);
+                    cx.notify();
+                    inserted
+                });
+                if inserted > 0 {
+                    self.resolve_pending_lead(cx);
+                }
+                self.update_status(cx);
+            }
+            SessionUpdate::Progress(progress) => {
+                self.status = progress_line(&progress).into();
+            }
+            SessionUpdate::Failed(message) => {
+                self.last_error = Some(message.clone());
+                self.status = message.into();
+            }
+            SessionUpdate::Preview { .. }
+            | SessionUpdate::RawPage { .. }
+            | SessionUpdate::Exported(_)
+            | SessionUpdate::Statistics(_) => {}
+        }
+        cx.notify();
+    }
+
+    fn report_session(&mut self, error: SessionError, cx: &mut Context<Self>) {
+        self.last_error = Some(error.to_string());
+        self.status = error.to_string().into();
+        cx.notify();
+    }
+
+    fn update_status(&mut self, cx: &mut Context<Self>) {
+        let scope = match &self.scope {
+            Scope::All => "All Messages".to_string(),
+            Scope::Label(label) => label.clone(),
+        };
+        let direction = match self.direction {
+            Direction::Ascending => "ascending",
+            Direction::Descending => "descending",
+        };
+        let selected = if self.selected_count > 0 {
+            format!(", {} selected", self.selected_count)
+        } else {
+            String::new()
+        };
+        self.status = format!(
+            "{scope}: {} messages{selected} \u{00b7} {}, {direction}",
+            self.view_total,
+            sort_label(self.sort)
+        )
+        .into();
+        cx.notify();
+    }
+
+    fn open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = Rc::new(StdFsProvider::new());
+        let view = cx.entity();
+        OpenPanel::new(provider)
+            .title("Open Mailbox")
+            .allows_multiple(false)
+            .can_choose_files(true)
+            .can_choose_directories(false)
+            .file_type_filter("Mailboxes", ["mbox", "mbx"])
+            .allows_other_types(true)
+            .on_finish(move |outcome, cx| {
+                if let Some(path) = outcome.paths.first() {
+                    view.update(cx, |view, cx| view.open_archive(path.clone(), None, cx));
+                }
+            })
+            .run_modal(window, cx);
+    }
+
+    fn open_archive(&mut self, path: PathBuf, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if !path.is_file() {
+            let message = format!("{} does not exist or is not a file.", path.display());
+            self.last_error = Some(message.clone());
+            self.status = message.clone().into();
+            if let Some(window) = window {
+                Alert::new("File Not Found")
+                    .message(message)
+                    .informative("Choose another archive with File > Open.")
+                    .button(AlertButton::new("ok", "OK").role(AlertRole::Default))
+                    .window_title("mbox")
+                    .run_modal(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        match self.session.open(&path) {
+            Ok(_) => {
+                self.last_error = None;
+                self.status = format!("Opening {}\u{2026}", display_name(&path)).into();
+                self.keys.borrow_mut().clear();
+                self.labels.clear();
+                self.scope = Scope::All;
+                self.view_total = 0;
+                self.lead = None;
+                self.selected_count = 0;
+                self.rows.update(cx, |rows, cx| {
+                    rows.clear_selection();
+                    rows.set_shape(0, 0);
+                    cx.notify();
+                });
+                self.rebuild_sources(cx);
+            }
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                self.status = error.to_string().into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_archive(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.session.close() {
+            self.report_session(error, cx);
+        } else {
+            self.status = "Closing\u{2026}".into();
+        }
+        cx.notify();
+    }
+
+    fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(archive) = self.session.archive() else {
+            self.open_panel(window, cx);
+            return;
+        };
+        let path = archive.source.clone();
+        self.open_archive(path, Some(window), cx);
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(|settings| {
+            settings.sidebar.expanded = !settings.sidebar.expanded;
+        });
+        self.sync_view_commands(cx);
+        cx.notify();
+    }
+
+    fn set_layout(&mut self, layout: LayoutMode, cx: &mut Context<Self>) {
+        self.settings.update(|settings| settings.layout = layout);
+        self.sync_view_commands(cx);
+        cx.notify();
+    }
+
+    fn source_event(&mut self, event: &SourceListEvent, cx: &mut Context<Self>) {
+        let SourceListEvent::Selected(id) = event else {
+            return;
+        };
+        let next = if id == "all" {
+            Scope::All
+        } else if let Some(label) = id.strip_prefix("label:") {
+            Scope::Label(label.to_string())
+        } else {
+            return;
+        };
+        if next == self.scope {
+            return;
+        }
+        self.scope = next;
+        self.request_current_view(cx);
+    }
+
+    fn request_current_view(&mut self, cx: &mut Context<Self>) {
+        let label = match &self.scope {
+            Scope::All => None,
+            Scope::Label(label) => Some(label.clone()),
+        };
+        let spec = ViewSpec {
+            query: String::new(),
+            label,
+            sort: self.sort,
+            direction: self.direction,
+            threaded: false,
+            within: None,
+        };
+        self.lead = None;
+        self.selected_count = 0;
+        self.rows.update(cx, |rows, cx| {
+            rows.clear_selection();
+            cx.notify();
+        });
+        self.status = "Building the view\u{2026}".into();
+        if let Err(error) = self.session.request_view(spec) {
+            self.report_session(error, cx);
+        }
+        cx.notify();
+    }
+
+    fn table_event(&mut self, event: &TableEvent, cx: &mut Context<Self>) {
+        match event {
+            TableEvent::SelectionSummary { count, lead } => {
+                self.selected_count = *count;
+                self.lead = lead.as_deref().and_then(sequence_of);
+                self.session.select(self.lead);
+                if let Some(sequence) = self.lead {
+                    if let Err(error) = self.session.request_preview(sequence) {
+                        tracing::debug!("preview was not requested: {error}");
+                    }
+                }
+                self.update_status(cx);
+            }
+            TableEvent::Activated(ids) => {
+                let sequence = ids.first().and_then(|key| {
+                    sequence_of(key).or_else(|| {
+                        pending_index(key).and_then(|index| self.keys.borrow().sequence_at(index))
+                    })
+                });
+                if let Some(sequence) = sequence {
+                    self.lead = Some(sequence);
+                    self.session.select(Some(sequence));
+                    if let Err(error) = self.session.request_preview(sequence) {
+                        tracing::debug!("preview was not requested: {error}");
+                    }
+                    self.status = format!("Message {sequence} selected").into();
+                    cx.notify();
+                }
+            }
+            TableEvent::Sorted { column, direction } => {
+                let Some(sort) = sort_key(column.as_ref()) else {
+                    return;
+                };
+                self.sort = sort;
+                self.direction = match direction {
+                    SortDirection::Ascending => Direction::Ascending,
+                    SortDirection::Descending => Direction::Descending,
+                };
+                self.request_current_view(cx);
+            }
+            TableEvent::RowsNeeded { revision, ranges } => {
+                if *revision != self.current_revision() {
+                    return;
+                }
+                for range in ranges {
+                    let Ok(offset) = u64::try_from(range.start) else {
+                        continue;
+                    };
+                    let Ok(length) = u32::try_from(range.len()) else {
+                        continue;
+                    };
+                    if let Err(error) = self.session.request_page(offset, length) {
+                        tracing::debug!("page was not requested: {error}");
+                    }
+                }
+            }
+            TableEvent::ContextMenuSummary { lead, count, .. } => {
+                self.selected_count = *count;
+                self.lead = lead.as_deref().and_then(sequence_of);
+                self.session.select(self.lead);
+                self.update_status(cx);
+            }
+            TableEvent::ContextMenu { .. }
+            | TableEvent::BackgroundContextMenu { .. }
+            | TableEvent::SelectionChanged(_)
+            | TableEvent::Edited { .. }
+            | TableEvent::Dropped { .. } => {}
+        }
+    }
+
+    /// A click on a placeholder selects a provisional key. Once the page
+    /// arrives, select the real row so the lead names a message.
+    fn resolve_pending_lead(&mut self, cx: &mut Context<Self>) {
+        let pending = self.rows.read(cx).lead().and_then(|key| pending_index(key));
+        let Some(index) = pending else {
+            return;
+        };
+        if self.keys.borrow().sequence_at(index).is_some() {
+            self.rows.update(cx, |rows, cx| {
+                rows.select(index);
+                cx.notify();
+            });
+            self.lead = self.keys.borrow().sequence_at(index);
+            self.session.select(self.lead);
+            self.selected_count = 1;
+            self.update_status(cx);
+        }
+    }
+
+    fn current_revision(&self) -> u64 {
+        self.session.view().map_or(0, |view| view.id)
+    }
+
+    fn rebuild_sources(&mut self, cx: &mut Context<Self>) {
+        let list = self.sources.clone();
+        let nodes = source_nodes(&self.labels);
+        let selected = self.scope.id();
+        {
+            let mut counts = self.counts.borrow_mut();
+            counts.clear();
+            counts.insert(
+                "all".into(),
+                usize::try_from(self.view_total).unwrap_or(usize::MAX),
+            );
+            for (label, count) in &self.labels {
+                counts.insert(
+                    format!("label:{label}"),
+                    usize::try_from(*count).unwrap_or(usize::MAX),
+                );
+            }
+        }
+        list.update(cx, |list, cx| {
+            if let Err(error) = list.replace(nodes, cx) {
+                tracing::warn!("source list could not be updated: {error}");
+                return;
+            }
+            list.select(&selected, cx);
+        });
+    }
+
+    fn sync_recent(&mut self, cx: &mut Context<Self>) {
+        let recent = self.settings.recent();
+        let handles: Vec<_> = (0..recent.len())
+            .map(|index| {
+                cx.listener(move |view, _: &CommandId, window, cx| {
+                    view.open_recent(index, window, cx)
+                })
+            })
+            .collect();
+        let existing: Vec<CommandId> = (0..crate::settings::MAX_RECENT)
+            .map(|index| CommandId::new(format!("{}{index}", ids::RECENT)))
+            .collect();
+        self.commands.update(cx, |registry, cx| {
+            for id in &existing {
+                registry.remove(id, cx);
+            }
+            for (index, handler) in handles.into_iter().enumerate() {
+                let label = recent
+                    .get(index)
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("Recent {index}"));
+                let descriptor =
+                    CommandDescriptor::action(&format!("{}{index}", ids::RECENT), &label);
+                if let Err(error) = registry.register(descriptor, handler, cx) {
+                    tracing::warn!("recent command was not registered: {error}");
+                }
+            }
+        });
+        self.rebuild_menus(cx);
+    }
+
+    fn open_recent(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let recent = self.settings.recent();
+        let Some(path) = recent.get(index).cloned() else {
+            return;
+        };
+        self.open_archive(path, Some(window), cx);
+    }
+
+    fn sync_view_commands(&mut self, cx: &mut Context<Self>) {
+        let sidebar = self.settings.value().sidebar.expanded;
+        let layout = self.settings.value().layout;
+        self.commands.update(cx, |registry, cx| {
+            for descriptor in [
+                CommandDescriptor::toggle(ids::SIDEBAR, "Show Sidebar", sidebar)
+                    .shortcut("secondary-b"),
+                CommandDescriptor::radio(
+                    ids::LAYOUT_HORIZONTAL,
+                    "List Above Reader",
+                    "layout",
+                    layout == LayoutMode::Horizontal,
+                ),
+                CommandDescriptor::radio(
+                    ids::LAYOUT_VERTICAL,
+                    "List Beside Reader",
+                    "layout",
+                    layout == LayoutMode::Vertical,
+                ),
+                CommandDescriptor::radio(
+                    ids::LAYOUT_LIST,
+                    "List Only",
+                    "layout",
+                    layout == LayoutMode::List,
+                ),
+            ] {
+                if let Err(error) = registry.publish(descriptor, cx) {
+                    tracing::warn!("command state was not published: {error}");
+                }
+            }
+        });
+        self.rebuild_menus(cx);
+    }
+
+    fn rebuild_menus(&mut self, cx: &mut Context<Self>) {
+        let mut models = self.menus.models(self.commands.read(cx), cx);
+        let recent = self.settings.recent();
+        if !recent.is_empty() {
+            let entries: Vec<MenuEntry> = (0..recent.len())
+                .map(|index| MenuEntry::Command(CommandId::new(format!("{}{index}", ids::RECENT))))
+                .collect();
+            if let Some(file) = models.iter_mut().find(|menu| menu.label == "File") {
+                let position = file
+                    .entries
+                    .iter()
+                    .position(
+                        |entry| matches!(entry, MenuEntry::Command(id) if id.as_str() == ids::OPEN),
+                    )
+                    .map_or(0, |index| index + 1);
+                file.entries.insert(
+                    position,
+                    MenuEntry::Submenu {
+                        label: "Open Recent".into(),
+                        entries,
+                    },
+                );
+            }
+        }
+        let bar = self.menu_bar.clone();
+        bar.update(cx, |bar, cx| bar.set_models(models, cx));
+    }
+
+    fn show_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = cx;
+        Alert::new("mbox Help")
+            .message("Open an MBOX archive with File > Open.")
+            .informative(
+                "mbox reads an existing archive in place. Labels, sorting and search build \
+                 on the same index; the archive itself is never written.",
+            )
+            .button(AlertButton::new("ok", "OK").role(AlertRole::Default))
+            .window_title("mbox")
+            .run_modal(window, cx);
+    }
+
+    fn save_geometry(&mut self, window: &Window) {
+        let bounds = window.bounds();
+        let frame = [
+            bounds.origin.x.as_f32(),
+            bounds.origin.y.as_f32(),
+            bounds.size.width.as_f32(),
+            bounds.size.height.as_f32(),
+        ];
+        self.settings
+            .update(|settings| settings.window = Some(frame));
+    }
+
+    fn on_close(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.save_geometry(window);
+        self.session.cancel();
+        cx.notify();
+    }
+
+    fn sidebar_element(&self) -> AnyElement {
+        self.sources.clone().into_any_element()
+    }
+
+    fn workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let _ = window;
+        let table = self.table.clone().into_any_element();
+        let reader = self.reader_element(cx);
+        match self.settings.value().layout {
+            LayoutMode::List => table,
+            LayoutMode::Horizontal | LayoutMode::Vertical => {
+                let orientation = if self.settings.value().layout == LayoutMode::Horizontal {
+                    SplitOrientation::Horizontal
+                } else {
+                    SplitOrientation::Vertical
+                };
+                let state = self.settings.value().split.clone();
+                let list = div()
+                    .size_full()
+                    .min_h(px(120.))
+                    .min_w(px(220.))
+                    .child(table)
+                    .into_any_element();
+                let pane = div()
+                    .size_full()
+                    .min_h(px(120.))
+                    .min_w(px(220.))
+                    .child(reader)
+                    .into_any_element();
+                let list_pane = SplitPane {
+                    min: 200.0,
+                    ..SplitPane::default()
+                };
+                let reader_pane = SplitPane {
+                    min: 160.0,
+                    ..SplitPane::default()
+                };
+                SplitView::new("message-split", orientation)
+                    .divider_style(SplitDividerStyle::Thin)
+                    .state(state)
+                    .on_resize(cx.listener(|view, state: &SplitState, _, cx| {
+                        view.settings
+                            .update(|settings| settings.split = state.clone());
+                        cx.notify();
+                    }))
+                    .pane("message-list", list_pane, list)
+                    .pane("message-reader", reader_pane, pane)
+                    .into_any_element()
+            }
+        }
+        .into_any_element()
+    }
+
+    fn reader_element(&mut self, cx: &Context<Self>) -> AnyElement {
+        let message = match self.lead {
+            Some(sequence) => format!("Message {sequence} selected."),
+            None => "Select a message to read it.".to_string(),
+        };
+        let theme = cx.theme().clone();
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .text_size(px(13.))
+            .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
+            .child(message)
+            .into_any_element()
+    }
+
+    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = Button::new("toolbar-open", "Open\u{2026}")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, window, cx| view.open_panel(window, cx)));
+        let theme = cx.theme().clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .h(px(theme.metrics.toolbar_height))
+            .child(open)
+            .into_any_element()
+    }
+
+    fn status_bar(&self, cx: &App) -> AnyElement {
+        let progress = self
+            .session
+            .progress()
+            .map(progress_line)
+            .unwrap_or_else(|| self.status.to_string());
+        let theme = cx.theme().clone();
+        div()
+            .h(px(theme.metrics.status_bar_height))
+            .flex()
+            .items_center()
+            .px(px(12.))
+            .text_size(px(theme.type_.size_small))
+            .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
+            .child(div().truncate().child(progress))
+            .into_any_element()
+    }
+
+    fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = Button::new("welcome-open", "Open Mailbox\u{2026}")
+            .size(ControlSize::Regular)
+            .on_click(cx.listener(|view, _, window, cx| view.open_panel(window, cx)));
+        let recent: Vec<PathBuf> = self.settings.recent().into_iter().take(5).collect();
+        let theme = cx.theme().clone();
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(12.))
+            .p(px(32.))
+            .text_color(silvestris::convert::hsla(theme.colors.text));
+        column = column
+            .child(div().text_size(px(20.)).child("mbox"))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
+                    .child("Open an MBOX archive to browse it in place."),
+            )
+            .child(open);
+        if !recent.is_empty() {
+            let mut list = div().flex().flex_col().gap(px(4.)).mt(px(12.));
+            for (index, path) in recent.iter().enumerate() {
+                let label = display_name(path);
+                list = list.child(
+                    Button::new(
+                        SharedString::from(format!("recent-{index}")),
+                        SharedString::from(label),
+                    )
+                    .size(ControlSize::Small)
+                    .on_click(
+                        cx.listener(move |view, _, window, cx| view.open_recent(index, window, cx)),
+                    ),
+                );
+            }
+            column = column.child(list);
+        }
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(column)
+            .into_any_element()
+    }
+
+    fn opening_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let cancel = Button::new("cancel-open", "Cancel")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.session.cancel();
+                view.status = "Cancelling\u{2026}".into();
+                cx.notify();
+            }));
+        let theme = cx.theme().clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .p(px(32.))
+            .text_color(silvestris::convert::hsla(theme.colors.text))
+            .child(self.status.clone())
+            .child(cancel)
+            .into_any_element()
+    }
+
+    fn failed_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let message = self
+            .session
+            .failure()
+            .map(str::to_owned)
+            .or_else(|| self.last_error.clone())
+            .unwrap_or_else(|| "The archive could not be opened.".into());
+        let try_again = Button::new("failed-retry", "Try Again")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, window, cx| view.reopen(window, cx)));
+        let another = Button::new("failed-open", "Open Another\u{2026}")
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, window, cx| view.open_panel(window, cx)));
+        let theme = cx.theme().clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .p(px(32.))
+            .text_size(px(13.))
+            .text_color(silvestris::convert::hsla(theme.colors.text))
+            .child(div().text_size(px(16.)).child("Could Not Open Archive"))
+            .child(
+                div()
+                    .max_w(px(520.))
+                    .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
+                    .child(message),
+            )
+            .child(div().flex().gap(px(8.)).child(try_again).child(another))
+            .into_any_element()
+    }
+
+    fn ready_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let sidebar = self.settings.value().sidebar;
+        let inspector = InspectorPreference {
+            visible: false,
+            pinned: false,
+            width: 260.0,
+        };
+        let rail_commands = self.commands.clone();
+        let rail = Button::new("sources-rail", "Sources")
+            .size(ControlSize::Mini)
+            .on_click(move |_, window, cx| {
+                dispatch(
+                    &rail_commands,
+                    None,
+                    &CommandId::new(ids::SIDEBAR),
+                    window,
+                    cx,
+                );
+            });
+        let content = self.workspace(window, cx);
+        let sidebar_content = self.sidebar_element();
+        Shell::new(
+            "mbox-shell",
+            sidebar,
+            inspector,
+            sidebar_content,
+            rail,
+            content,
+        )
+        .on_sidebar_change(cx.listener(|view, preference, _, cx| {
+            view.settings
+                .update(|settings| settings.sidebar = *preference);
+            view.sync_view_commands(cx);
+            cx.notify();
+        }))
+        .into_any_element()
+    }
+
+    fn title(&self) -> SharedString {
+        match self.session.archive() {
+            Some(archive) => SharedString::from(display_name(&archive.source)),
+            None => SharedString::from("mbox"),
+        }
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content: AnyElement = match self.session.lifecycle() {
+            Lifecycle::Empty => self.empty_state(cx),
+            Lifecycle::Opening { .. } | Lifecycle::Closing { .. } => self.opening_state(cx),
+            Lifecycle::Failed { .. } => self.failed_state(cx),
+            Lifecycle::Ready(_) => self.ready_state(window, cx),
+        };
+        let toolbar = self.toolbar(cx);
+        let status = self.status_bar(cx);
+        let menu_bar = div()
+            .flex()
+            .flex_col()
+            .child(self.menu_bar.clone())
+            .into_any_element();
+        let entity = cx.entity();
+        let frame = WindowFrame::new(self.title())
+            .tab_bar(menu_bar)
+            .toolbar(toolbar, cx.theme().metrics.toolbar_height)
+            .bottom_bar(status)
+            .on_close_requested(move |window, cx| {
+                entity.update(cx, |view, cx| view.on_close(window, cx));
+                true
+            });
+        CommandScope::new("mbox-commands", CONTEXT, self.commands.clone()).child(
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                    if let Some(path) = paths.paths().first() {
+                        view.open_archive(path.clone(), None, cx);
+                    }
+                }))
+                .child(frame.child(content)),
+        )
+    }
+}
+
+/// The default message columns.
+fn message_columns() -> Vec<TableColumn<Row>> {
+    vec![
+        TableColumn::custom(
+            "subject",
+            "Subject",
+            |row: &Row, cell: &CellContext, _window, _cx| {
+                let mut line = div().flex().items_center().gap(px(6.));
+                if let Some(thread) = row.thread {
+                    if thread.depth > 0 {
+                        line = line.child(div().flex_none().w(px(f32::from(thread.depth) * 12.)));
+                    }
+                }
+                line = line.child(icon_text("", format::subject_label(row)));
+                let label = format::attachment_label(row.has_attachments);
+                if !label.is_empty() {
+                    line = line.child(
+                        div()
+                            .flex_none()
+                            .text_color(silvestris::convert::hsla(cell.text))
+                            .child(label),
+                    );
+                }
+                line.into_any_element()
+            },
+        )
+        .text_value(|row| SharedString::from(format::subject_label(row)))
+        .width(300.)
+        .external_sortable(),
+        TableColumn::text("from", "From", |row: &Row| {
+            SharedString::from(format::from_label(row))
+        })
+        .width(160.)
+        .external_sortable(),
+        TableColumn::text("date", "Date", |row: &Row| {
+            SharedString::from(format::date_label(row.date, "%b %e, %Y %H:%M"))
+        })
+        .width(150.)
+        .external_sortable(),
+        TableColumn::text("size", "Size", |row: &Row| {
+            SharedString::from(format::size_label(row.size))
+        })
+        .width(70.)
+        .align(ColumnAlign::Trailing)
+        .external_sortable(),
+        TableColumn::text("labels", "Labels", |row: &Row| {
+            SharedString::from(format::labels_label(row))
+        })
+        .width(120.)
+        .hidden(true),
+    ]
+}
+
+fn source_nodes(labels: &[(String, u64)]) -> Vec<SourceNode> {
+    let mut nodes = vec![SourceNode::section(
+        "mailboxes",
+        "Mailboxes",
+        vec![SourceNode::new("all", "All Messages")],
+    )];
+    if !labels.is_empty() {
+        let children: Vec<SourceNode> = labels
+            .iter()
+            .map(|(label, _)| SourceNode::new(format!("label:{label}"), label.clone()))
+            .collect();
+        nodes.push(SourceNode::section("labels", "Labels", children));
+    }
+    nodes
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn sort_key(column: &str) -> Option<SortKey> {
+    match column {
+        "date" => Some(SortKey::Date),
+        "from" => Some(SortKey::From),
+        "subject" => Some(SortKey::Subject),
+        "size" => Some(SortKey::Size),
+        _ => None,
+    }
+}
+
+fn sort_label(sort: SortKey) -> &'static str {
+    match sort {
+        SortKey::Date => "Date",
+        SortKey::From => "From",
+        SortKey::Subject => "Subject",
+        SortKey::Size => "Size",
+    }
+}
+
+fn progress_line(progress: &Progress) -> String {
+    let job = match progress.kind {
+        mbox_archive::JobKind::Indexing => "Indexing",
+        mbox_archive::JobKind::Searching => "Searching",
+        mbox_archive::JobKind::Threading => "Threading",
+        mbox_archive::JobKind::Exporting => "Exporting",
+        mbox_archive::JobKind::Statistics => "Computing statistics",
+    };
+    match progress.total {
+        Some(total) if total > 0 => {
+            let percent = progress.completed.saturating_mul(100) / total;
+            format!("{job}: {percent}% of {total}")
+        }
+        _ => format!("{job}: {} done", progress.completed),
+    }
+}
+
+/// Open the reader window.
+pub fn open(
+    cx: &mut App,
+    session: ArchiveSession,
+    settings: Settings,
+    initial: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let default_bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+    let bounds = match settings.value().window {
+        Some([x, y, width, height])
+            if width.is_finite() && height.is_finite() && width >= 640.0 && height >= 420.0 =>
+        {
+            Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+        }
+        _ => default_bounds,
+    };
+    let options = window_options("mbox", bounds, size(px(640.), px(420.)), cx);
+    open_window(options, cx, |window, cx| {
+        cx.new(|cx| AppView::new(window, session, settings, initial, cx))
+    })?;
+    cx.activate(true);
+    Ok(())
+}
+
+/// The settings and cache roots, both under the user's own directories.
+///
+/// The settings file lives in the configuration directory; the disk index
+/// lives in the cache directory. Neither is ever written next to an archive.
+#[must_use]
+pub fn user_paths() -> (PathBuf, PathBuf) {
+    let base = dirs::config_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let settings = base.join("mbox-desktop").join("settings.json");
+    let cache = dirs::cache_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("mbox-desktop")
+        .join("index");
+    (settings, cache)
+}

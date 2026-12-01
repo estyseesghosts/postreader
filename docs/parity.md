@@ -11,20 +11,20 @@ semantics come from the upstream backend, not from an approximation.
 
 | Upstream | Source | Desktop route | Status |
 |---|---|---|---|
-| `open FILE` | `main.rs` `Open` | File → Open, Ctrl+O, drag-open, command-line path | pending |
+| `open FILE` | `main.rs` `Open` | File → Open, Ctrl+O, drag-open, command-line path | done |
 | `index FILE [--force]` | `main.rs` `Index` | implicit on open; Tools → Rebuild Index | pending |
 | index cache validation | `index/builder.rs` | own cache index with source fingerprint; legacy sidecars ignored | done |
-| cancel indexing | `build_index_cancelable` | Cancel in the opening progress area | pending |
+| cancel indexing | `build_index_cancelable` | Cancel in the opening progress area | done |
 | empty file vs invalid MBOX | `index/builder.rs` | distinct alert text | pending |
 
 ## Browsing
 
 | Upstream | Source | Desktop route | Status |
 |---|---|---|---|
-| message list | `tui/app.rs` | paged table: attachment, From, Subject, Date, Size; optional To/labels | pending |
-| layouts horizontal/vertical/list-only | `app.rs` layouts | View menu and persisted preference | pending |
-| label sidebar | `app.rs` labels | source list with index counts | pending |
-| sort by date/from/subject/size | `app.rs` sort fields | column headers and View → Sort | pending |
+| message list | `tui/app.rs` | paged table: attachment, From, Subject, Date, Size; optional To/labels | partial |
+| layouts horizontal/vertical/list-only | `app.rs` layouts | View menu and persisted preference | done |
+| label sidebar | `app.rs` labels | source list with index counts | done |
+| sort by date/from/subject/size | `app.rs` sort fields | column headers and View → Sort | done |
 | threads | `tui/threading.rs` | Threaded View toggle | pending |
 | marked messages | `app.rs` marked set | Mark/Unmark, View Marks, Export Marked | pending |
 | full headers | `tui/widgets/mail_view.rs` | reader Full Headers mode | pending |

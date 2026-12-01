@@ -56,6 +56,7 @@ pub use row::ViewSpec;
 pub use service::ArchiveService;
 pub use service::Generation;
 pub use service::Lifecycle;
+pub use service::OpenedArchive;
 pub use service::RequestTag;
 pub use service::ServiceEvent;
 pub use service::ServiceHandle;
