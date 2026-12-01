@@ -34,6 +34,11 @@ use crate::builder::IndexOptions;
 use crate::error::ArchiveError;
 use crate::error::Result;
 use crate::export::export;
+use crate::export::export_attachments;
+use crate::export::extract_attachment_to;
+use crate::export::save_full_body;
+use crate::export::AttachmentReport;
+use crate::export::ExportNaming;
 use crate::export::ExportOptions;
 use crate::export::ExportReport;
 use crate::export::ExportScope;
@@ -190,6 +195,33 @@ pub enum ServiceEvent {
         /// The aggregates.
         stats: Box<ArchiveStats>,
     },
+    /// One attachment was written.
+    AttachmentSaved {
+        /// Request that produced it.
+        tag: RequestTag,
+        /// Message the part belongs to.
+        sequence: u64,
+        /// MIME part identity within the message.
+        part_index: usize,
+        /// Where the file was written.
+        path: PathBuf,
+    },
+    /// A bulk attachment export finished.
+    AttachmentsExported {
+        /// Request that produced it.
+        tag: RequestTag,
+        /// What was written.
+        report: AttachmentReport,
+    },
+    /// A full message body was written.
+    BodySaved {
+        /// Request that produced it.
+        tag: RequestTag,
+        /// Message the body belongs to.
+        sequence: u64,
+        /// Where the file was written.
+        path: PathBuf,
+    },
     /// A request failed. The tag says which.
     RequestFailed {
         /// Request that failed.
@@ -212,6 +244,9 @@ impl ServiceEvent {
             | Self::RawPage { tag, .. }
             | Self::Progress { tag, .. }
             | Self::Exported { tag, .. }
+            | Self::AttachmentSaved { tag, .. }
+            | Self::AttachmentsExported { tag, .. }
+            | Self::BodySaved { tag, .. }
             | Self::Statistics { tag, .. }
             | Self::RequestFailed { tag, .. } => Some(tag.generation),
         }
@@ -441,6 +476,9 @@ impl SessionState {
             ServiceEvent::ViewBuilt { tag, .. }
             | ServiceEvent::Labels { tag, .. }
             | ServiceEvent::Exported { tag, .. }
+            | ServiceEvent::AttachmentSaved { tag, .. }
+            | ServiceEvent::AttachmentsExported { tag, .. }
+            | ServiceEvent::BodySaved { tag, .. }
             | ServiceEvent::Statistics { tag, .. }
             | ServiceEvent::RequestFailed { tag, .. } => self.accepts_tag(*tag),
         }
@@ -576,6 +614,56 @@ impl ServiceHandle {
     /// Compute archive statistics.
     pub fn statistics(&self, tag: RequestTag) -> Submit {
         self.submit(&self.background, Command::Statistics { tag })
+    }
+
+    /// Write one attachment of one message to `destination`.
+    pub fn extract_attachment(
+        &self,
+        tag: RequestTag,
+        sequence: u64,
+        part_index: usize,
+        destination: PathBuf,
+    ) -> Submit {
+        self.submit(
+            &self.background,
+            Command::ExtractAttachment {
+                tag,
+                sequence,
+                part_index,
+                destination,
+            },
+        )
+    }
+
+    /// Write every attachment in `scope` under `destination`.
+    pub fn export_attachments(
+        &self,
+        tag: RequestTag,
+        scope: ExportScope,
+        naming: ExportNaming,
+        destination: PathBuf,
+    ) -> Submit {
+        self.submit(
+            &self.background,
+            Command::ExportAttachments {
+                tag,
+                scope: Box::new(scope),
+                naming,
+                destination,
+            },
+        )
+    }
+
+    /// Write the full body of one message to `destination`.
+    pub fn save_full_body(&self, tag: RequestTag, sequence: u64, destination: PathBuf) -> Submit {
+        self.submit(
+            &self.background,
+            Command::SaveFullBody {
+                tag,
+                sequence,
+                destination,
+            },
+        )
     }
 
     /// Cancel every running job without waiting for a queue.
@@ -794,6 +882,23 @@ enum Command {
     },
     Statistics {
         tag: RequestTag,
+    },
+    ExtractAttachment {
+        tag: RequestTag,
+        sequence: u64,
+        part_index: usize,
+        destination: PathBuf,
+    },
+    ExportAttachments {
+        tag: RequestTag,
+        scope: Box<ExportScope>,
+        naming: ExportNaming,
+        destination: PathBuf,
+    },
+    SaveFullBody {
+        tag: RequestTag,
+        sequence: u64,
+        destination: PathBuf,
     },
 }
 
@@ -1137,6 +1242,75 @@ fn background_lane(
                     Ok(stats) => ServiceEvent::Statistics {
                         tag,
                         stats: Box::new(stats),
+                    },
+                    Err(error) => ServiceEvent::RequestFailed { tag, error },
+                };
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+            Command::ExtractAttachment {
+                tag,
+                sequence,
+                part_index,
+                destination,
+            } => {
+                let Some(reader) = reader_for(&open, tag, &events, &unavailable) else {
+                    continue;
+                };
+                let event = match extract_attachment_to(reader, sequence, part_index, &destination)
+                {
+                    Ok(path) => ServiceEvent::AttachmentSaved {
+                        tag,
+                        sequence,
+                        part_index,
+                        path,
+                    },
+                    Err(error) => ServiceEvent::RequestFailed { tag, error },
+                };
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+            Command::ExportAttachments {
+                tag,
+                scope,
+                naming,
+                destination,
+            } => {
+                let Some(reader) = reader_for(&open, tag, &events, &unavailable) else {
+                    continue;
+                };
+                let token = control.begin();
+                let mut progress = EventProgress::new(events.clone(), tag);
+                let event = match export_attachments(
+                    reader,
+                    &scope,
+                    naming,
+                    &destination,
+                    &mut progress,
+                    &token,
+                ) {
+                    Ok(report) => ServiceEvent::AttachmentsExported { tag, report },
+                    Err(error) => ServiceEvent::RequestFailed { tag, error },
+                };
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+            Command::SaveFullBody {
+                tag,
+                sequence,
+                destination,
+            } => {
+                let Some(reader) = reader_for(&open, tag, &events, &unavailable) else {
+                    continue;
+                };
+                let event = match save_full_body(reader, sequence, &destination) {
+                    Ok(path) => ServiceEvent::BodySaved {
+                        tag,
+                        sequence,
+                        path,
                     },
                     Err(error) => ServiceEvent::RequestFailed { tag, error },
                 };

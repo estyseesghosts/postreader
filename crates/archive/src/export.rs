@@ -1245,6 +1245,47 @@ pub fn extract_attachment(
             path: destination.to_path_buf(),
         });
     }
+    let (filename, bytes) = attachment_part(index, sequence, part_index)?;
+    std::fs::create_dir_all(destination).map_err(|error| ArchiveError::io(destination, error))?;
+    write_attachment(&filename, &bytes, destination)
+        .map_err(|error| ArchiveError::io(destination, error))
+}
+
+/// Extract one attachment part of one message to exactly `file`.
+///
+/// The save panel has already asked the user about replacing an existing
+/// file, so this writes the path itself rather than adding a unique suffix.
+/// The source archive is still refused.
+pub fn extract_attachment_to(
+    index: &impl IndexRead,
+    sequence: u64,
+    part_index: usize,
+    file: &Path,
+) -> Result<PathBuf> {
+    if mboxshell::fsutil::same_file(file, index.source()) {
+        return Err(ArchiveError::DestinationIsSource {
+            path: file.to_path_buf(),
+        });
+    }
+    let Some(folder) = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Err(ArchiveError::Unsupported(
+            "choose a file for the attachment".to_string(),
+        ));
+    };
+    let (_, bytes) = attachment_part(index, sequence, part_index)?;
+    ensure_folder(folder).map_err(|error| ArchiveError::io(folder, error))?;
+    std::fs::write(file, &bytes).map_err(|error| ArchiveError::io(file, error))?;
+    Ok(file.to_path_buf())
+}
+
+fn attachment_part(
+    index: &impl IndexRead,
+    sequence: u64,
+    part_index: usize,
+) -> Result<(String, Vec<u8>)> {
     let mut source = SourceReader::open(index.source(), index.fingerprint().length)?;
     let entry = index.entry(sequence)?;
     let raw = source.read_all(&entry, MAX_CONVERT_BYTES)?;
@@ -1269,7 +1310,38 @@ pub fn extract_attachment(
             "attachment part {part_index} of message {sequence} could not be decoded"
         )));
     };
-    std::fs::create_dir_all(destination).map_err(|error| ArchiveError::io(destination, error))?;
-    write_attachment(&attachment.filename, &bytes, destination)
-        .map_err(|error| ArchiveError::io(destination, error))
+    Ok((attachment.filename.clone(), bytes))
+}
+
+/// Write the full decoded text of one message to exactly `file`.
+///
+/// The preview is bounded; this reads the whole message instead and is the
+/// explicit action offered when the preview was truncated. Messages above
+/// [`MAX_CONVERT_BYTES`] are refused rather than silently cut.
+pub fn save_full_body(index: &impl IndexRead, sequence: u64, file: &Path) -> Result<PathBuf> {
+    if mboxshell::fsutil::same_file(file, index.source()) {
+        return Err(ArchiveError::DestinationIsSource {
+            path: file.to_path_buf(),
+        });
+    }
+    let Some(folder) = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Err(ArchiveError::Unsupported(
+            "choose a file for the body".to_string(),
+        ));
+    };
+    let mut source = SourceReader::open(index.source(), index.fingerprint().length)?;
+    let entry = index.entry(sequence)?;
+    let raw = source.read_all(&entry, MAX_CONVERT_BYTES)?;
+    let body = mboxshell::parser::mime::parse_message_body(&raw)?;
+    let text = match (body.text, body.html) {
+        (Some(text), _) => text,
+        (None, Some(html)) => mboxshell::parser::mime::html_to_text(&html, 80),
+        (None, None) => String::new(),
+    };
+    ensure_folder(folder).map_err(|error| ArchiveError::io(folder, error))?;
+    std::fs::write(file, text.as_bytes()).map_err(|error| ArchiveError::io(file, error))?;
+    Ok(file.to_path_buf())
 }

@@ -27,10 +27,10 @@ semantics come from the upstream backend, not from an approximation.
 | sort by date/from/subject/size | `app.rs` sort fields | column headers and View → Sort | done |
 | threads | `tui/threading.rs` | Threaded View toggle | pending |
 | marked messages | `app.rs` marked set | Mark/Unmark, View Marks, Export Marked | pending |
-| full headers | `tui/widgets/mail_view.rs` | reader Full Headers mode | pending |
-| raw source | `mail_view.rs` | reader Raw Source mode, paged | pending |
-| in-body search | `mail_view.rs` | reader Find Next/Previous with match count | pending |
-| attachment list and popup | `attachment_popup.rs` | reader attachment section | pending |
+| full headers | `tui/widgets/mail_view.rs` | reader Full Headers mode | done |
+| raw source | `mail_view.rs` | reader Raw Source mode, paged | done |
+| in-body search | `mail_view.rs` | reader Find Next/Previous with match count | done |
+| attachment list and popup | `attachment_popup.rs` | reader attachment section | partial |
 
 ## Search
 
@@ -50,10 +50,10 @@ semantics come from the upstream backend, not from an approximation.
 | EML single/multiple, `--qp` | `export/eml.rs` | Export sheet → EML, Save As | pending |
 | CSV, separator, File column | `export/csv.rs` | Export sheet → CSV | pending |
 | TXT | `export/text.rs` | Export sheet → TXT | pending |
-| HTML sanitized/raw/remote/inline | `export/html.rs` | Export sheet → HTML with warned options | pending |
+| HTML sanitized/raw/remote/inline | `export/html.rs` | Export sheet → HTML with warned options | partial |
 | MBOX selection | `export/mbox.rs` | Export sheet → MBOX file | pending |
 | Maildir | `export/maildir.rs` | Export sheet → Maildir directory | pending |
-| attachments, date/sequence naming | `export/attachment.rs` | Save Attachment(s), Tools → Extract Attachments | pending |
+| attachments, date/sequence naming | `export/attachment.rs` | Save Attachment(s), Tools → Extract Attachments | partial |
 | merge inputs, dedup, source header | `export/mbox.rs` | Tools → Merge Mailboxes | pending |
 | marked/filtered/all scopes | `main.rs` `--query` | frozen scope count in the sheet | pending |
 

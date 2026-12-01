@@ -14,7 +14,10 @@ use mbox_archive::preview::RawPage;
 use mbox_archive::ArchiveService;
 use mbox_archive::ArchiveStats;
 use mbox_archive::Direction;
+use mbox_archive::ExportNaming;
+use mbox_archive::ExportOptions;
 use mbox_archive::ExportReport;
+use mbox_archive::ExportScope;
 use mbox_archive::Generation;
 use mbox_archive::IndexOptions;
 use mbox_archive::Lifecycle;
@@ -103,6 +106,24 @@ pub enum SessionUpdate {
     Exported(ExportReport),
     /// Statistics were computed.
     Statistics(Box<ArchiveStats>),
+    /// One attachment was written.
+    AttachmentSaved {
+        /// Message the part belongs to.
+        sequence: u64,
+        /// MIME part identity.
+        part_index: usize,
+        /// Where the file went.
+        path: PathBuf,
+    },
+    /// A bulk attachment export finished.
+    AttachmentsExported(mbox_archive::AttachmentReport),
+    /// A full message body was written.
+    BodySaved {
+        /// Message the body belongs to.
+        sequence: u64,
+        /// Where the file went.
+        path: PathBuf,
+    },
 }
 
 impl SessionUpdate {
@@ -121,6 +142,15 @@ impl SessionUpdate {
             Self::Progress(progress) => progress_line(progress),
             Self::Failed(message) => message.clone(),
             Self::Exported(report) => format!("Exported to {}", report.destination.display()),
+            Self::AttachmentSaved { path, .. } => {
+                format!("Saved attachment to {}", path.display())
+            }
+            Self::AttachmentsExported(report) => format!(
+                "Saved {} attachment files to {}",
+                report.written,
+                report.destination.display()
+            ),
+            Self::BodySaved { path, .. } => format!("Saved the full body to {}", path.display()),
             Self::Statistics(stats) => stats
                 .summary_lines()
                 .first()
@@ -311,6 +341,70 @@ impl ArchiveSession {
         Self::accepted(self.service.handle().raw_page(tag, sequence, offset, limit))
     }
 
+    /// Write one attachment of one message to `destination`.
+    pub fn extract_attachment(
+        &mut self,
+        sequence: u64,
+        part_index: usize,
+        destination: PathBuf,
+    ) -> Result<(), SessionError> {
+        let generation = self.generation().ok_or(SessionError::NoArchive)?;
+        let tag = self.service.handle().tag(generation);
+        Self::accepted(self.service.handle().extract_attachment(
+            tag,
+            sequence,
+            part_index,
+            destination,
+        ))
+    }
+
+    /// Write every attachment in `scope` under `destination`.
+    pub fn export_attachments(
+        &mut self,
+        scope: ExportScope,
+        naming: ExportNaming,
+        destination: PathBuf,
+    ) -> Result<(), SessionError> {
+        let generation = self.generation().ok_or(SessionError::NoArchive)?;
+        let tag = self.service.handle().tag(generation);
+        Self::accepted(
+            self.service
+                .handle()
+                .export_attachments(tag, scope, naming, destination),
+        )
+    }
+
+    /// Run a bounded export of `scope` in `options`.
+    pub fn export(
+        &mut self,
+        scope: ExportScope,
+        options: ExportOptions,
+        destination: PathBuf,
+    ) -> Result<(), SessionError> {
+        let generation = self.generation().ok_or(SessionError::NoArchive)?;
+        let tag = self.service.handle().tag(generation);
+        Self::accepted(
+            self.service
+                .handle()
+                .export(tag, scope, options, destination),
+        )
+    }
+
+    /// Write the full body of `sequence` to `destination`.
+    pub fn save_full_body(
+        &mut self,
+        sequence: u64,
+        destination: PathBuf,
+    ) -> Result<(), SessionError> {
+        let generation = self.generation().ok_or(SessionError::NoArchive)?;
+        let tag = self.service.handle().tag(generation);
+        Self::accepted(
+            self.service
+                .handle()
+                .save_full_body(tag, sequence, destination),
+        )
+    }
+
     /// Drain up to `max` worker events and translate the ones that belong to
     /// the current generation, view and selection.
     pub fn pump(&mut self, max: usize) -> Vec<SessionUpdate> {
@@ -366,6 +460,22 @@ impl ArchiveSession {
                 }
                 ServiceEvent::Statistics { stats, .. } if accepted => {
                     updates.push(SessionUpdate::Statistics(stats));
+                }
+                ServiceEvent::AttachmentSaved {
+                    sequence,
+                    part_index,
+                    path,
+                    ..
+                } if accepted => updates.push(SessionUpdate::AttachmentSaved {
+                    sequence,
+                    part_index,
+                    path,
+                }),
+                ServiceEvent::AttachmentsExported { report, .. } if accepted => {
+                    updates.push(SessionUpdate::AttachmentsExported(report));
+                }
+                ServiceEvent::BodySaved { sequence, path, .. } if accepted => {
+                    updates.push(SessionUpdate::BodySaved { sequence, path })
                 }
                 ServiceEvent::RequestFailed { error, .. } if accepted => {
                     updates.push(SessionUpdate::Failed(error.to_string()));

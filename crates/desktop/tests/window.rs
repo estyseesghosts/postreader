@@ -1,4 +1,5 @@
-//! Window wiring: opening a real archive, the first page and the source list.
+//! Window wiring: opening a real archive, the first page, the reader and the
+//! source list.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -7,6 +8,7 @@ use std::time::Instant;
 use gpui::App;
 use gpui::TestAppContext;
 use mbox_desktop::app::AppView;
+use mbox_desktop::reader::ReaderMode;
 use mbox_desktop::settings::Settings;
 use mbox_viewer::session::ArchiveSession;
 
@@ -26,6 +28,7 @@ impl Fixture {
             data.push_str(&format!(
                 "From sender{index}@example.com Mon, 01 Jan 2024 09:00:00 +0000\n\
                  From: Sender {index} <sender{index}@example.com>\n\
+                 To: Reader <reader@example.com>\n\
                  Subject: Message {index}\n\
                  Date: Mon, 01 Jan 2024 09:0{index}:00 +0000\n\
                  Message-ID: <{index}@example.com>\n\
@@ -46,16 +49,20 @@ impl Fixture {
     }
 }
 
-#[test]
-fn opening_an_archive_shows_the_first_page_of_the_table() {
-    let fixture = Fixture::new(3);
-    let mut app = TestAppContext::single();
+fn install_theme(app: &mut TestAppContext) {
     app.update(|cx| {
         silvestris::theme::install(
             silvestris::ThemePreference::explicit(silvestris::ThemeId::AQUA_LIGHT),
             cx,
-        )
+        );
     });
+}
+
+#[test]
+fn opening_an_archive_shows_the_first_page_of_the_table() {
+    let fixture = Fixture::new(3);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
 
     let source = fixture.source.clone();
     let cache = fixture.cache();
@@ -99,16 +106,88 @@ fn opening_an_archive_shows_the_first_page_of_the_table() {
 }
 
 #[test]
+fn selecting_a_row_loads_its_body_in_the_reader() {
+    let fixture = Fixture::new(3);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+
+    // Wait for the first page, then select the newest message.
+    let deadline = Instant::now() + DEADLINE;
+    while Instant::now() < deadline {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.drain_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        if cx.debug_bounds("table-row-0").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    view.update(cx, |view, cx| view.select_row(0, cx));
+    cx.run_until_parked();
+
+    let deadline = Instant::now() + DEADLINE;
+    let mut loaded = false;
+    while Instant::now() < deadline {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.drain_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        loaded = cx.read(|cx| {
+            let reader = view.read(cx).reader().clone();
+            reader.read(cx).preview().is_some()
+        });
+        if loaded {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(loaded, "the selected message's preview arrived");
+
+    let (subject, body, mode, attachments) = cx.read(|cx| {
+        let reader = view.read(cx).reader().clone();
+        let reader = reader.read(cx);
+        let preview = reader.preview().expect("preview");
+        (
+            preview.subject.clone(),
+            preview.text().to_owned(),
+            reader.mode(),
+            preview.attachments.len(),
+        )
+    });
+    assert_eq!(subject, "Message 2");
+    assert!(
+        body.contains("Body number 2"),
+        "the decoded body is shown, got {body:?}"
+    );
+    assert_eq!(mode, ReaderMode::Plain);
+    assert_eq!(attachments, 0);
+    let selected = cx.read(|cx| view.read(cx).selected_count());
+    assert_eq!(selected, 1, "the status line counts the selected row");
+}
+
+#[test]
 fn a_missing_path_leaves_the_window_empty() {
     let fixture = Fixture::new(0);
     let missing = fixture.dir.path().join("absent.mbox");
     let mut app = TestAppContext::single();
-    app.update(|cx| {
-        silvestris::theme::install(
-            silvestris::ThemePreference::explicit(silvestris::ThemeId::AQUA_LIGHT),
-            cx,
-        )
-    });
+    install_theme(&mut app);
+
     let cache = fixture.cache();
     let settings = fixture.settings();
     let (view, cx) = app.add_window_view(move |window, cx| {

@@ -147,7 +147,8 @@ pub struct Preview {
     pub body_text: Option<String>,
     /// Whether the decoded text was cut to the budget.
     pub body_truncated: bool,
-    /// Whether the message carries an HTML part.
+    /// Whether the message can be rendered as HTML: it carries an HTML part,
+    /// or the plain body can be converted into a sanitized page for export.
     pub html_present: bool,
     /// Attachment list from the bounded parse.
     pub attachments: Vec<AttachmentView>,

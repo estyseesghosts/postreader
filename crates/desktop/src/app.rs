@@ -23,10 +23,15 @@ use gpui::Context;
 use gpui::Entity;
 use gpui::ExternalPaths;
 use gpui::FocusHandle;
+use gpui::Focusable;
 use gpui::SharedString;
 use gpui::Task;
 use gpui::Window;
 use mbox_archive::Direction;
+use mbox_archive::ExportFormat;
+use mbox_archive::ExportNaming;
+use mbox_archive::ExportOptions;
+use mbox_archive::ExportScope;
 use mbox_archive::Lifecycle;
 use mbox_archive::Progress;
 use mbox_archive::Row;
@@ -73,6 +78,7 @@ use silvestris::core::split::SplitOrientation;
 use silvestris::core::split::SplitPane;
 use silvestris::core::split::SplitState;
 use silvestris::file_panel::OpenPanel;
+use silvestris::file_panel::SavePanel;
 use silvestris::file_panel::StdFsProvider;
 use silvestris::shell::Shell;
 use silvestris::split::SplitView;
@@ -81,6 +87,8 @@ use silvestris::standard_menus::StandardMenus;
 use silvestris::standard_windows::AppMetadata;
 use silvestris::ActiveTheme;
 
+use crate::reader::ReaderEvent;
+use crate::reader::ReaderView;
 use crate::settings::LayoutMode;
 use crate::settings::Settings;
 
@@ -207,6 +215,7 @@ pub struct AppView {
     counts: Rc<RefCell<BTreeMap<String, usize>>>,
     rows: Entity<PagedRows<Row>>,
     table: Entity<TableView<Row>>,
+    reader: Entity<ReaderView>,
     keys: Rc<RefCell<RowKeys>>,
     labels: Vec<(String, u64)>,
     scope: Scope,
@@ -267,6 +276,7 @@ impl AppView {
         };
 
         let counts: Rc<RefCell<BTreeMap<String, usize>>> = Rc::new(RefCell::new(BTreeMap::new()));
+        let reader = cx.new(|cx| ReaderView::new(window, cx));
         // The initial tree is one section with one unique row; `replace`
         // rejects only duplicate or empty ids, which cannot occur here.
         let sources = cx.new(|cx| {
@@ -296,6 +306,7 @@ impl AppView {
             counts,
             rows,
             table,
+            reader,
             keys,
             labels: Vec::new(),
             scope: Scope::All,
@@ -323,6 +334,15 @@ impl AppView {
         let subscription = cx.subscribe(&table, |view, _, event: &TableEvent, cx| {
             view.table_event(event, cx);
         });
+        view._subscriptions.push(subscription);
+        let reader = view.reader.clone();
+        let subscription = cx.subscribe_in(
+            &reader,
+            window,
+            |view, _, event: &ReaderEvent, window, cx| {
+                view.reader_event(event, window, cx);
+            },
+        );
         view._subscriptions.push(subscription);
         view.sync_view_commands(cx);
         if let Some(path) = initial {
@@ -456,6 +476,30 @@ impl AppView {
         self.selected_count
     }
 
+    /// The reader pane.
+    #[must_use]
+    pub fn reader(&self) -> &Entity<ReaderView> {
+        &self.reader
+    }
+
+    /// Select the row at `index` and show it in the reader. Keyboard
+    /// navigation uses this, and so do tests that need a known lead.
+    pub fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(sequence) = self.keys.borrow().sequence_at(index) else {
+            return;
+        };
+        self.rows.update(cx, |rows, cx| {
+            rows.select(index);
+            cx.notify();
+        });
+        self.lead = Some(sequence);
+        self.session.select(Some(sequence));
+        self.selected_count = self.rows.read(cx).selected_count();
+        self.show_message(sequence, cx);
+        self.update_status(cx);
+        cx.notify();
+    }
+
     /// Poll the worker lanes. A frame drains a bounded burst; while idle the
     /// interval is longer, so an open window does not spin.
     fn start_pump(&mut self, cx: &mut Context<Self>) {
@@ -481,6 +525,7 @@ impl AppView {
                 self.keys.borrow_mut().clear();
                 self.labels.clear();
                 self.scope = Scope::All;
+                self.reader.update(cx, |reader, cx| reader.clear(cx));
                 self.view_total = info.message_count;
                 self.sort = SortKey::Date;
                 self.direction = Direction::Descending;
@@ -514,6 +559,7 @@ impl AppView {
                 self.selected_count = 0;
                 self.labels.clear();
                 self.scope = Scope::All;
+                self.reader.update(cx, |reader, cx| reader.clear(cx));
                 self.rows.update(cx, |rows, cx| {
                     rows.clear_selection();
                     rows.set_shape(0, 0);
@@ -571,12 +617,222 @@ impl AppView {
                 self.last_error = Some(message.clone());
                 self.status = message.into();
             }
-            SessionUpdate::Preview { .. }
-            | SessionUpdate::RawPage { .. }
-            | SessionUpdate::Exported(_)
-            | SessionUpdate::Statistics(_) => {}
+            SessionUpdate::Preview { sequence, preview } => {
+                self.reader.update(cx, |reader, cx| {
+                    reader.show(sequence, *preview, cx);
+                });
+                self.request_next_raw(cx);
+            }
+            SessionUpdate::RawPage { sequence, page } => {
+                self.reader.update(cx, |reader, cx| {
+                    reader.append_raw(sequence, page.offset, page.bytes, page.complete, cx);
+                });
+                self.request_next_raw(cx);
+            }
+            SessionUpdate::AttachmentSaved { path, .. } => {
+                self.status = format!("Saved attachment to {}", path.display()).into();
+            }
+            SessionUpdate::AttachmentsExported(report) => {
+                self.status = format!(
+                    "Saved {} attachment files to {}",
+                    report.written,
+                    report.destination.display()
+                )
+                .into();
+            }
+            SessionUpdate::BodySaved { path, .. } => {
+                self.status = format!("Saved the full body to {}", path.display()).into();
+            }
+            SessionUpdate::Exported(_) | SessionUpdate::Statistics(_) => {}
         }
         cx.notify();
+    }
+
+    /// Ask for the reader's next raw page when it still wants one.
+    fn request_next_raw(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .reader
+            .update(cx, |reader, _| reader.next_raw_request());
+        let Some((sequence, offset)) = next else {
+            return;
+        };
+        if let Err(error) = self
+            .session
+            .request_raw_page(sequence, offset, crate::reader::RAW_PAGE)
+        {
+            self.reader.update(cx, |reader, cx| reader.fail_raw(cx));
+            self.report_session(error, cx);
+        }
+    }
+
+    /// Show a message in the reader: its row metadata at once, then the body.
+    fn show_message(&mut self, sequence: u64, cx: &mut Context<Self>) {
+        let index = self.rows.update(cx, |rows, _| rows.locate_lead());
+        let row = index.and_then(|index| self.rows.read(cx).row(index).cloned());
+        self.reader
+            .update(cx, |reader, cx| reader.begin(sequence, row.as_ref(), cx));
+        if let Err(error) = self.session.request_preview(sequence) {
+            self.reader.update(cx, |reader, cx| {
+                reader.fail(sequence, error.to_string(), cx)
+            });
+            self.report_session(error, cx);
+        }
+    }
+
+    fn reader_event(&mut self, event: &ReaderEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ReaderEvent::SaveAttachment {
+                sequence,
+                part_index,
+            } => self.save_attachment(*sequence, *part_index, window, cx),
+            ReaderEvent::SaveAllAttachments { sequence } => {
+                self.save_all_attachments(*sequence, window, cx);
+            }
+            ReaderEvent::SaveFullBody { sequence } => {
+                self.save_full_body(*sequence, window, cx);
+            }
+            ReaderEvent::ExportHtml { sequence } => {
+                self.export_html(*sequence, window, cx);
+            }
+            ReaderEvent::RawPage { sequence, offset } => {
+                if let Err(error) =
+                    self.session
+                        .request_raw_page(*sequence, *offset, crate::reader::RAW_PAGE)
+                {
+                    self.reader.update(cx, |reader, cx| reader.fail_raw(cx));
+                    self.report_session(error, cx);
+                }
+            }
+            ReaderEvent::Dismiss => {
+                self.table.read(cx).focus_handle(cx).focus(window, cx);
+            }
+        }
+    }
+
+    fn save_attachment(
+        &mut self,
+        sequence: u64,
+        part_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .reader
+            .read(cx)
+            .preview()
+            .and_then(|preview| {
+                preview
+                    .attachments
+                    .iter()
+                    .find(|attachment| attachment.part_index == part_index)
+            })
+            .map(|attachment| attachment.filename.clone())
+            .unwrap_or_else(|| format!("attachment-{part_index}"));
+        let provider = Rc::new(StdFsProvider::new());
+        let view = cx.entity();
+        SavePanel::new(provider)
+            .name(name)
+            .confirmation_label("Save")
+            .on_finish(move |outcome, cx| {
+                let Some(path) = outcome.first_path() else {
+                    return;
+                };
+                view.update(cx, |view, cx| {
+                    match view
+                        .session
+                        .extract_attachment(sequence, part_index, path.clone())
+                    {
+                        Ok(()) => {
+                            view.status = format!("Saving {}", path.display()).into();
+                        }
+                        Err(error) => view.report_session(error, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .begin_sheet(window.window_handle(), window, cx);
+    }
+
+    fn save_all_attachments(&mut self, sequence: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = Rc::new(StdFsProvider::new());
+        let view = cx.entity();
+        OpenPanel::new(provider)
+            .title("Save Attachments")
+            .allows_multiple(false)
+            .can_choose_files(false)
+            .can_choose_directories(true)
+            .on_finish(move |outcome, cx| {
+                let Some(directory) = outcome.paths.first().cloned() else {
+                    return;
+                };
+                view.update(cx, |view, cx| {
+                    match view.session.export_attachments(
+                        ExportScope::Selected(vec![sequence]),
+                        ExportNaming::DateSubject,
+                        directory,
+                    ) {
+                        Ok(()) => view.status = "Saving attachments\u{2026}".into(),
+                        Err(error) => view.report_session(error, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .begin_sheet(window.window_handle(), window, cx);
+    }
+
+    fn save_full_body(&mut self, sequence: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = Rc::new(StdFsProvider::new());
+        let view = cx.entity();
+        SavePanel::new(provider)
+            .name(format!("message-{sequence}.txt"))
+            .confirmation_label("Save")
+            .on_finish(move |outcome, cx| {
+                let Some(path) = outcome.first_path() else {
+                    return;
+                };
+                view.update(cx, |view, cx| {
+                    match view.session.save_full_body(sequence, path.clone()) {
+                        Ok(()) => {
+                            view.status = format!("Saving {}", path.display()).into();
+                        }
+                        Err(error) => view.report_session(error, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .begin_sheet(window.window_handle(), window, cx);
+    }
+
+    fn export_html(&mut self, sequence: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = Rc::new(StdFsProvider::new());
+        let view = cx.entity();
+        OpenPanel::new(provider)
+            .title("Export Message as HTML")
+            .allows_multiple(false)
+            .can_choose_files(false)
+            .can_choose_directories(true)
+            .on_finish(move |outcome, cx| {
+                let Some(directory) = outcome.paths.first().cloned() else {
+                    return;
+                };
+                view.update(cx, |view, cx| {
+                    match view.session.export(
+                        ExportScope::Selected(vec![sequence]),
+                        ExportOptions {
+                            format: ExportFormat::Html,
+                            ..ExportOptions::default()
+                        },
+                        directory,
+                    ) {
+                        Ok(()) => {
+                            view.status = "Exporting sanitized HTML\u{2026}".into();
+                        }
+                        Err(error) => view.report_session(error, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .begin_sheet(window.window_handle(), window, cx);
     }
 
     fn report_session(&mut self, error: SessionError, cx: &mut Context<Self>) {
@@ -750,9 +1006,7 @@ impl AppView {
                 self.lead = lead.as_deref().and_then(sequence_of);
                 self.session.select(self.lead);
                 if let Some(sequence) = self.lead {
-                    if let Err(error) = self.session.request_preview(sequence) {
-                        tracing::debug!("preview was not requested: {error}");
-                    }
+                    self.show_message(sequence, cx);
                 }
                 self.update_status(cx);
             }
@@ -765,9 +1019,7 @@ impl AppView {
                 if let Some(sequence) = sequence {
                     self.lead = Some(sequence);
                     self.session.select(Some(sequence));
-                    if let Err(error) = self.session.request_preview(sequence) {
-                        tracing::debug!("preview was not requested: {error}");
-                    }
+                    self.show_message(sequence, cx);
                     self.status = format!("Message {sequence} selected").into();
                     cx.notify();
                 }
@@ -828,6 +1080,9 @@ impl AppView {
             self.lead = self.keys.borrow().sequence_at(index);
             self.session.select(self.lead);
             self.selected_count = 1;
+            if let Some(sequence) = self.lead {
+                self.show_message(sequence, cx);
+            }
             self.update_status(cx);
         }
     }
@@ -1050,21 +1305,8 @@ impl AppView {
     }
 
     fn reader_element(&mut self, cx: &Context<Self>) -> AnyElement {
-        let message = match self.lead {
-            Some(sequence) => format!("Message {sequence} selected."),
-            None => "Select a message to read it.".to_string(),
-        };
-        let theme = cx.theme().clone();
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(24.))
-            .text_size(px(13.))
-            .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
-            .child(message)
-            .into_any_element()
+        let _ = cx;
+        self.reader.clone().into_any_element()
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {

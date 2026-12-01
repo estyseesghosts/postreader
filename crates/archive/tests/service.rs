@@ -6,6 +6,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use mbox_archive::ArchiveService;
+use mbox_archive::ExportNaming;
 use mbox_archive::ExportOptions;
 use mbox_archive::ExportScope;
 use mbox_archive::IndexOptions;
@@ -38,6 +39,34 @@ impl Fixture {
                  Body number {index}.\n\n"
             ));
         }
+        std::fs::write(&source, data).expect("fixture");
+        let cache = dir.path().join("cache");
+        Self {
+            _dir: dir,
+            source,
+            cache,
+        }
+    }
+
+    /// One message with one text attachment, for the attachment commands.
+    fn with_attachment() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("attached.mbox");
+        let data = "From sender@example.com Mon, 01 Jan 2024 09:00:00 +0000\n\
+                    From: Sender <sender@example.com>\n\
+                    Subject: With attachment\n\
+                    Date: Mon, 01 Jan 2024 09:00:00 +0000\n\
+                    Message-ID: <attached@example.com>\n\
+                    MIME-Version: 1.0\n\
+                    Content-Type: multipart/mixed; boundary=\"part\"\n\n\
+                    --part\n\
+                    Content-Type: text/plain\n\n\
+                    Body with attachment.\n\
+                    --part\n\
+                    Content-Type: text/plain; name=\"notes.txt\"\n\
+                    Content-Disposition: attachment; filename=\"notes.txt\"\n\n\
+                    hello attachment\n\
+                    --part--\n\n";
         std::fs::write(&source, data).expect("fixture");
         let cache = dir.path().join("cache");
         Self {
@@ -207,6 +236,93 @@ fn an_export_runs_on_the_background_lane_and_reports_its_scope() {
         }
         other => panic!("export failed: {other:?}"),
     }
+    service.shutdown();
+}
+
+#[test]
+fn attachments_are_written_through_the_service() {
+    let fixture = Fixture::with_attachment();
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+    let generation = open_ready(&fixture, &service, &mut state);
+
+    state.set_selection(Some(0));
+    let preview_tag = service.handle().tag(generation);
+    assert_eq!(service.handle().preview(preview_tag, 0), Submit::Accepted);
+    let preview = match wait(
+        &service,
+        |event| matches!(event, ServiceEvent::Preview { tag, .. } if *tag == preview_tag),
+    ) {
+        ServiceEvent::Preview { preview, .. } => preview,
+        other => panic!("unexpected event {other:?}"),
+    };
+    let part_index = preview
+        .attachments
+        .first()
+        .expect("the fixture carries one attachment")
+        .part_index;
+
+    let destination = fixture._dir.path().join("notes.txt");
+    let tag = service.handle().tag(generation);
+    assert_eq!(
+        service
+            .handle()
+            .extract_attachment(tag, 0, part_index, destination.clone()),
+        Submit::Accepted
+    );
+    let saved = wait(
+        &service,
+        |event| matches!(event, ServiceEvent::AttachmentSaved { tag: current, .. } if *current == tag),
+    );
+    match saved {
+        ServiceEvent::AttachmentSaved { path, .. } => assert_eq!(path, destination),
+        other => panic!("unexpected event {other:?}"),
+    }
+    let written = std::fs::read_to_string(&destination).expect("attachment file");
+    assert!(written.contains("hello attachment"));
+
+    let folder = fixture._dir.path().join("parts");
+    let tag = service.handle().tag(generation);
+    assert_eq!(
+        service.handle().export_attachments(
+            tag,
+            ExportScope::Selected(vec![0]),
+            ExportNaming::DateSubject,
+            folder.clone(),
+        ),
+        Submit::Accepted
+    );
+    let exported = wait(
+        &service,
+        |event| matches!(event, ServiceEvent::AttachmentsExported { tag: current, .. } if *current == tag),
+    );
+    match exported {
+        ServiceEvent::AttachmentsExported { report, .. } => {
+            assert_eq!(report.written, 1);
+            assert_eq!(report.failed, 0);
+            assert_eq!(report.destination, folder);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    assert!(folder.is_dir());
+
+    let body = fixture._dir.path().join("full-body.txt");
+    let tag = service.handle().tag(generation);
+    assert_eq!(
+        service.handle().save_full_body(tag, 0, body.clone()),
+        Submit::Accepted
+    );
+    let saved = wait(
+        &service,
+        |event| matches!(event, ServiceEvent::BodySaved { tag: current, .. } if *current == tag),
+    );
+    match saved {
+        ServiceEvent::BodySaved { path, .. } => assert_eq!(path, body),
+        other => panic!("unexpected event {other:?}"),
+    }
+    let text = std::fs::read_to_string(&body).expect("body file");
+    assert!(text.contains("Body with attachment."));
+    assert!(!text.contains("hello attachment"));
     service.shutdown();
 }
 
