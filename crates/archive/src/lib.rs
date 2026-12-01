@@ -9,6 +9,7 @@
 
 pub mod builder;
 pub mod error;
+pub mod export;
 pub mod fingerprint;
 pub mod identity;
 pub mod index;
@@ -17,11 +18,21 @@ pub mod progress;
 pub mod query;
 pub mod row;
 pub mod schema;
+pub mod source;
 pub mod stats;
 
 pub use builder::IndexOptions;
 pub use error::ArchiveError;
 pub use error::Result;
+pub use export::export;
+pub use export::export_attachments;
+pub use export::AttachmentReport;
+pub use export::ExportFormat;
+pub use export::ExportNaming;
+pub use export::ExportOptions;
+pub use export::ExportReport;
+pub use export::ExportScope;
+pub use export::HtmlExportOptions;
 pub use identity::ArchiveId;
 pub use identity::MessageId;
 pub use identity::Revision;

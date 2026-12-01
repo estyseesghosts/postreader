@@ -6,13 +6,13 @@ line-by-line map of the source; the crates and rustdoc cover that.
 ## Crates
 
 ```text
-archive ──> mboxshell backend (parser, MIME, search grammar, exporters)
+archive ---> mboxshell backend (parser, MIME, search grammar, exporters)
    ^
-   │  owned DTOs only
+   |  owned DTOs only
 viewer
    ^
-   │
-desktop ──> Silvestris ──> GPUI
+   |
+desktop ---> Silvestris ---> GPUI
 ```
 
 `archive` is headless and testable without a display. `viewer` turns archive
@@ -30,10 +30,10 @@ therefore costs over a gigabyte before the UI exists, and `build_index` returns
 the whole `Vec<MailEntry>`. Rendering virtualization does not fix that: the
 collection is still resident.
 
-The desktop path stores one row per message in SQLite under the application's
-cache directory. Bodies and attachment bytes are never indexed. A page read
-returns 128–256 projected rows; the full lossless `MailEntry` is a blob that is
-decoded only when a caller needs every field.
+The desktop path stores one row per message in a redb database under the
+application's cache directory. Bodies and attachment bytes are never indexed.
+A page read returns bounded projected rows; the full lossless `MailEntry` is a
+blob that is decoded only when a caller needs every field.
 
 The source is opened read-only. A cache is valid only when the file's size,
 nanosecond modification time and a SHA-256 prefix fingerprint match the values
@@ -44,13 +44,13 @@ archive.
 ## Worker model
 
 ```text
-GPUI thread ── commands/progress──> worker service
-      ▲                                  │
-      └──────── owned DTOs ──────────────┘
+GPUI thread --- commands/progress ---> worker service
+      ^                                    |
+      +--------- owned DTOs ---------------+
 ```
 
 One index/metadata lane and one reader lane; export and search jobs share a
-bounded background lane. All seeks, MIME parses, SQLite queries, exports and
+bounded background lane. All seeks, MIME parses, index queries, exports and
 statistics run off the GPUI thread. The UI never joins a worker or takes a lock
 that is held during I/O.
 
@@ -65,24 +65,27 @@ across threads.
 
 ## Bounded data
 
-- Index build streams records in transactions of 512–2048 rows.
-- Paged reads materialize the active view's ordinal mapping in SQLite and fetch
-  by ordinal; no deep `OFFSET`, no all-row copy in the process.
+- Index build streams records in bounded transactions.
+- Paged reads fetch a view's rows by ordinal from the index; no deep `OFFSET`,
+  no all-row copy in the process.
 - Previews have an 8 MiB raw input budget and a 4 MiB decoded-text budget. The
   retained preview cache is byte-weighted, 16 MiB by default.
 - Raw source display pages over the file; it never allocates the whole message.
 - Full-text search reads and decodes one bounded message at a time and never
   populates the preview cache.
-- Exports stream per message and report per-message failure.
+- Exports stream per message and report per-message failure. Conversion formats
+  that need the whole message are refused above a documented bound; EML, MBOX
+  and Maildir stream instead.
 
 ## Search
 
-The query string is parsed by mboxShell's `parse_query`; no SQL translation is
-attempted. Paged execution feeds bounded batches of decoded entries through
-mboxShell's own metadata predicate and, when `needs_body_scan` says so, its
-full-text check. This keeps OR/NOT precedence, unicode folding, date boundaries
-and free-text semantics identical by construction. SQL is used only to narrow
-cheap filters and to order rows; it never decides a text match.
+The query string is parsed by mboxShell's `parse_query`; no translation into
+index queries is attempted. Paged execution feeds bounded batches of decoded
+entries through mboxShell's own metadata predicate and, when `needs_body_scan`
+says so, its full-text check. This keeps OR/NOT precedence, unicode folding,
+date boundaries and free-text semantics identical by construction. The index
+is used only to narrow cheap filters and to order rows; it never decides a text
+match.
 
 ## Reads and truncation
 
@@ -96,6 +99,6 @@ message by checked range.
 
 The window is a Silvestris `WindowFrame` with a toolbar, a source list for
 labels, a paged message table and a reader. The table talks to a paged row
-source: cache miss draws a stable placeholder and requests a range outside
+source: a cache miss draws a stable placeholder and requests a range outside
 render. Selection identity is the message identity (archive generation plus
 sequence), never the viewport ordinal.

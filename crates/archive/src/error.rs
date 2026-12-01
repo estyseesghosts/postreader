@@ -66,6 +66,21 @@ pub enum ArchiveError {
     /// mailbox size whose offsets do not fit the platform.
     #[error("{0}")]
     Unsupported(String),
+
+    /// The source changed after the index was built, so its offsets can no
+    /// longer be trusted.
+    #[error("the archive changed on disk; reopen it first: {}", path.display())]
+    SourceChanged {
+        /// Source file involved.
+        path: PathBuf,
+    },
+
+    /// The chosen destination is the archive being read.
+    #[error("this is the archive being read, not an output: {}", path.display())]
+    DestinationIsSource {
+        /// Path the caller asked to write.
+        path: PathBuf,
+    },
 }
 
 impl ArchiveError {
