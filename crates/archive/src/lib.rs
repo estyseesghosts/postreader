@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod builder;
 pub mod error;
 pub mod export;
@@ -18,9 +19,13 @@ pub mod progress;
 pub mod query;
 pub mod row;
 pub mod schema;
+pub mod service;
 pub mod source;
 pub mod stats;
 
+pub use access::ArchiveReader;
+pub use access::IndexRead;
+pub use access::MAX_PAGE;
 pub use builder::IndexOptions;
 pub use error::ArchiveError;
 pub use error::Result;
@@ -48,4 +53,12 @@ pub use row::SortKey;
 pub use row::ViewInfo;
 pub use row::ViewKind;
 pub use row::ViewSpec;
+pub use service::ArchiveService;
+pub use service::Generation;
+pub use service::Lifecycle;
+pub use service::RequestTag;
+pub use service::ServiceEvent;
+pub use service::ServiceHandle;
+pub use service::SessionState;
+pub use service::Submit;
 pub use stats::ArchiveStats;

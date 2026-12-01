@@ -49,15 +49,26 @@ GPUI thread --- commands/progress ---> worker service
       +--------- owned DTOs ---------------+
 ```
 
-One index/metadata lane and one reader lane; export and search jobs share a
-bounded background lane. All seeks, MIME parses, index queries, exports and
-statistics run off the GPUI thread. The UI never joins a worker or takes a lock
-that is held during I/O.
+Three lanes, each on its own thread and each holding its own handle:
+
+- the index lane owns the one writing handle: open, rebuild and view building
+  (search, sorting, threading);
+- the reader lane holds a read-only handle and answers pages, previews and raw
+  pages, so a long search never delays the message the user selected;
+- the background lane holds another read-only handle for export and
+  statistics, with room for one running job and one waiting.
+
+The cache is opened in redb's multi-writer mode so the read-only handles can
+share the file with the live writer. Every handle is created and dropped on the
+thread that uses it; no open file handle is sent between threads.
 
 Every open has a generation. Every request carries the archive generation and
-a monotonically increasing revision; a result whose tags do not match the
-current state is dropped. Preview requests are latest-wins, and paging requests
-are coalesced.
+a monotonically increasing revision; a result whose tag does not match the
+current state is dropped. Preview requests are latest-wins, and the reader
+lane coalesces the previews already queued before it decodes one. Paging
+requests are bounded by what the table is missing, not by the archive size.
+Cancellation is an atomic token checked at I/O boundaries, so a replaced or
+closed archive stops its jobs without waiting behind the queue.
 
 `MboxStore` contains `Rc` and mutable seek state, so it stays on its worker
 thread. The archive crate owns its own read helpers instead of sending it

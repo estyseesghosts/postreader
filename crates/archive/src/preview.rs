@@ -16,10 +16,10 @@ use mboxshell::parser::header::decode_encoded_words;
 use mboxshell::parser::header::parse_date;
 use mboxshell::parser::mime;
 
+use crate::access::IndexRead;
 use crate::error::ArchiveError;
 use crate::error::Result;
 use crate::identity::MessageId;
-use crate::index::ArchiveIndex;
 
 /// Raw bytes read for one preview.
 pub const RAW_PREVIEW_BUDGET: u64 = 8 * 1024 * 1024;
@@ -182,7 +182,11 @@ pub struct RawPage {
 ///
 /// Every read is validated against the fingerprint's source length with
 /// checked arithmetic before it reaches the file.
-pub fn read_preview(index: &ArchiveIndex, sequence: u64, options: ReadOptions) -> Result<Preview> {
+pub fn read_preview(
+    index: &impl IndexRead,
+    sequence: u64,
+    options: ReadOptions,
+) -> Result<Preview> {
     let options = options.sanitized();
     let entry = index.entry(sequence)?;
     let source = index.source();
@@ -271,7 +275,7 @@ pub fn read_preview(index: &ArchiveIndex, sequence: u64, options: ReadOptions) -
 
 /// Read one bounded page of the raw message source.
 pub fn read_raw_page(
-    index: &ArchiveIndex,
+    index: &impl IndexRead,
     sequence: u64,
     offset: u64,
     limit: u32,
@@ -305,7 +309,7 @@ pub fn read_raw_page(
 }
 
 /// Read the raw header block of one message, bounded by `limit`.
-pub fn read_raw_headers(index: &ArchiveIndex, sequence: u64, limit: u32) -> Result<Vec<u8>> {
+pub fn read_raw_headers(index: &impl IndexRead, sequence: u64, limit: u32) -> Result<Vec<u8>> {
     let entry = index.entry(sequence)?;
     check_range(index.fingerprint().length, entry.offset, entry.length)?;
     let wanted = entry.length.min(u64::from(limit.min(RAW_PAGE_MAX)));
@@ -474,6 +478,7 @@ fn truncate_text(text: String, budget: u64) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::ArchiveIndex;
     use crate::progress::NoProgress;
     use crate::CancelToken;
 

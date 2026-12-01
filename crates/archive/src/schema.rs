@@ -28,7 +28,10 @@ use crate::row::ViewInfo;
 use crate::row::ViewSpec;
 
 /// Current schema version. Bump when a table or record changes meaning.
-pub const SCHEMA_VERSION: u64 = 1;
+///
+/// Version 2 opens the store in multi-writer mode, which lets each worker lane
+/// have its own handle; version 1 caches were single-writer.
+pub const SCHEMA_VERSION: u64 = 2;
 
 /// Projected row records, keyed by message sequence.
 pub const MESSAGES: TableDefinition<u64, &[u8]> = TableDefinition::new("messages");
@@ -177,9 +180,16 @@ pub struct StoredViewRow {
 }
 
 /// Create the store with a bounded page cache.
+///
+/// The store is opened for multiple writers so that each worker lane can hold
+/// its own handle: the index lane keeps the writing one, and the reader,
+/// export and statistics lanes share the file read-only. redb's default
+/// single-writer mode refuses a second handle, even a read-only one.
 pub fn create(path: &std::path::Path) -> Result<Database> {
     let mut builder = redb::Builder::new();
-    builder.set_cache_size(64 * 1024 * 1024);
+    builder
+        .set_cache_size(64 * 1024 * 1024)
+        .set_concurrency_mode(redb::ConcurrencyMode::MultiWriter);
     let database = builder.create(path)?;
     // redb creates a table when it is first written. Opening every table once
     // in a committed transaction makes an empty archive's views and scans
@@ -213,7 +223,20 @@ pub fn create(path: &std::path::Path) -> Result<Database> {
 
 /// Open an existing store.
 pub fn open(path: &std::path::Path) -> Result<Database> {
-    Ok(Database::open(path)?)
+    let mut builder = redb::Builder::new();
+    builder
+        .set_cache_size(64 * 1024 * 1024)
+        .set_concurrency_mode(redb::ConcurrencyMode::MultiWriter);
+    Ok(builder.open(path)?)
+}
+
+/// Open an existing store for reading only, sharing it with the writer lane.
+pub fn open_read_only(path: &std::path::Path) -> Result<redb::ReadOnlyDatabase> {
+    let mut builder = redb::Builder::new();
+    builder
+        .set_cache_size(16 * 1024 * 1024)
+        .set_concurrency_mode(redb::ConcurrencyMode::MultiWriter);
+    Ok(builder.open_read_only(path)?)
 }
 
 /// Write several metadata values in one transaction.
@@ -230,7 +253,7 @@ pub fn write_meta(database: &Database, values: &[(&str, String)]) -> Result<()> 
 }
 
 /// Read one metadata value.
-pub fn read_meta(database: &Database, key: &str) -> Result<Option<String>> {
+pub fn read_meta(database: &dyn ReadableDatabase, key: &str) -> Result<Option<String>> {
     let transaction = database.begin_read()?;
     let table = transaction.open_table(META)?;
     let value = table.get(key)?.map(|value| value.value().to_string());
@@ -238,7 +261,7 @@ pub fn read_meta(database: &Database, key: &str) -> Result<Option<String>> {
 }
 
 /// Validate the schema version and return the message count.
-pub fn validate(database: &Database) -> Result<u64> {
+pub fn validate(database: &dyn ReadableDatabase) -> Result<u64> {
     let version =
         read_meta(database, "schema_version")?.and_then(|value| value.parse::<u64>().ok());
     if version != Some(SCHEMA_VERSION) {
@@ -273,7 +296,7 @@ pub fn store_fingerprint(database: &Database, fingerprint: &SourceFingerprint) -
 }
 
 /// Read the fingerprint recorded at build time.
-pub fn load_fingerprint(database: &Database) -> Result<Option<SourceFingerprint>> {
+pub fn load_fingerprint(database: &dyn ReadableDatabase) -> Result<Option<SourceFingerprint>> {
     let Some(length) = read_meta(database, "source_length")? else {
         return Ok(None);
     };

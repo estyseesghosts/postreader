@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use mboxshell::model::mail::MailEntry;
 use redb::Database;
 use redb::ReadableDatabase;
-use redb::ReadableMultimapTable;
 use redb::ReadableTable;
 
 use crate::builder;
@@ -23,14 +22,7 @@ use crate::row::ViewInfo;
 use crate::row::ViewSpec;
 use crate::schema;
 use crate::schema::StoredView;
-use crate::schema::StoredViewRow;
 use crate::CancelToken;
-
-/// Most rows one page request may ask for.
-///
-/// A caller that wants more can ask again; the cap keeps a single request from
-/// becoming an accidental all-row read.
-pub const MAX_PAGE: u32 = 512;
 
 /// An open, validated index for one archive.
 ///
@@ -118,89 +110,23 @@ impl ArchiveIndex {
 
     /// Decode the full entry for one message.
     pub fn entry(&self, sequence: u64) -> Result<MailEntry> {
-        let transaction = self.database.begin_read()?;
-        let table = transaction.open_table(schema::ENTRIES)?;
-        let guard = table
-            .get(sequence)?
-            .ok_or_else(|| ArchiveError::Unsupported(format!("no message at {sequence}")))?;
-        let entry: MailEntry = postcard::from_bytes(guard.value()).map_err(|error| {
-            ArchiveError::Unsupported(format!("message {sequence} cannot be decoded: {error}"))
-        })?;
-        if entry.sequence != sequence {
-            return Err(ArchiveError::Unsupported(format!(
-                "message {sequence} decoded with sequence {}",
-                entry.sequence
-            )));
-        }
-        Ok(entry)
+        crate::access::read_entry(&self.database, sequence)
     }
 
     /// Read one page of rows from a view.
     pub fn rows(&self, view: u64, offset: u64, limit: u32) -> Result<Vec<Row>> {
-        let limit = u64::from(limit.min(MAX_PAGE));
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let end = offset.saturating_add(limit);
-        let transaction = self.database.begin_read()?;
-        let view_rows = transaction.open_table(schema::VIEW_ROWS)?;
-        let messages = transaction.open_table(schema::MESSAGES)?;
-
-        let archive = self.archive;
-        let mut page = Vec::with_capacity(usize::try_from(limit).unwrap_or(0));
-        for item in view_rows.range((view, offset)..(view, end))? {
-            let (_key, value) = item?;
-            let stored: StoredViewRow = postcard::from_bytes(value.value()).map_err(|error| {
-                ArchiveError::Unsupported(format!("view row cannot be decoded: {error}"))
-            })?;
-            let guard = messages.get(stored.sequence)?.ok_or_else(|| {
-                ArchiveError::Unsupported(format!(
-                    "view points at missing message {}",
-                    stored.sequence
-                ))
-            })?;
-            let row: schema::StoredRow = postcard::from_bytes(guard.value()).map_err(|error| {
-                ArchiveError::Unsupported(format!(
-                    "message {} row cannot be decoded: {error}",
-                    stored.sequence
-                ))
-            })?;
-            page.push(row.as_row(archive, stored.sequence, stored.thread));
-        }
-        Ok(page)
+        crate::access::read_rows(&self.database, self.archive, view, offset, limit)
     }
 
     /// Labels present in the archive and how many messages carry each.
     pub fn label_counts(&self) -> Result<Vec<(String, u64)>> {
-        let transaction = self.database.begin_read()?;
-        let table = transaction.open_multimap_table(schema::LABELS)?;
-        let mut counts = Vec::new();
-        for item in table.iter()? {
-            let (label, values) = item?;
-            let mut count = 0u64;
-            for value in values {
-                let _ = value?;
-                count += 1;
-            }
-            counts.push((label.value().to_string(), count));
-        }
-        counts.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(counts)
+        crate::access::read_label_counts(&self.database)
     }
 
     /// Describe a published view.
     pub fn view(&self, view: u64) -> Result<Option<ViewInfo>> {
-        let transaction = self.database.begin_read()?;
-        let table = transaction.open_table(schema::VIEWS)?;
-        let Some(guard) = table.get(view)? else {
-            return Ok(None);
-        };
-        let stored: StoredView = postcard::from_bytes(guard.value()).map_err(|error| {
-            ArchiveError::Unsupported(format!("view metadata cannot be decoded: {error}"))
-        })?;
-        Ok(Some(stored.as_info(view)))
+        crate::access::read_view(&self.database, view)
     }
-
     /// Build a view, reusing a completed identical view when one exists.
     pub fn build_view(
         &self,
@@ -234,11 +160,6 @@ impl ArchiveIndex {
         Ok(None)
     }
 
-    /// The backing store, for crate-internal aggregates.
-    pub(crate) fn database_for_stats(&self) -> &Database {
-        &self.database
-    }
-
     /// Drop every view and view row except the given ones.
     /// Keeping the newest complete view and its predecessor lets a cancelled
     /// search revert without leaving every historical result on disk.
@@ -256,6 +177,32 @@ impl ArchiveIndex {
         }
         transaction.commit()?;
         Ok(())
+    }
+}
+
+impl crate::access::IndexRead for ArchiveIndex {
+    fn database(&self) -> &dyn ReadableDatabase {
+        &self.database
+    }
+
+    fn source(&self) -> &Path {
+        &self.source
+    }
+
+    fn cache_path(&self) -> &Path {
+        &self.cache_path
+    }
+
+    fn fingerprint(&self) -> &SourceFingerprint {
+        &self.fingerprint
+    }
+
+    fn archive_id(&self) -> ArchiveId {
+        self.archive
+    }
+
+    fn message_count(&self) -> u64 {
+        self.message_count
     }
 }
 

@@ -31,9 +31,9 @@ use mboxshell::export::maildir::MaildirWriter;
 use mboxshell::model::mail::MailBody;
 use mboxshell::model::mail::MailEntry;
 
+use crate::access::IndexRead;
 use crate::error::ArchiveError;
 use crate::error::Result;
-use crate::index::ArchiveIndex;
 use crate::progress::CancelToken;
 use crate::progress::JobKind;
 use crate::progress::Progress;
@@ -312,7 +312,7 @@ impl ExportReport {
 /// destination that is the source, an unreadable message range, or a full disk
 /// is an error, and a partially written single-file output is removed.
 pub fn export(
-    index: &ArchiveIndex,
+    index: &impl IndexRead,
     scope: &ExportScope,
     options: &ExportOptions,
     destination: &Path,
@@ -404,7 +404,7 @@ pub fn export(
 }
 
 /// Resolve how many messages a scope covers, without collecting them.
-pub fn resolve_scope(index: &ArchiveIndex, scope: &ExportScope) -> Result<ScopeInfo> {
+pub fn resolve_scope(index: &impl IndexRead, scope: &ExportScope) -> Result<ScopeInfo> {
     match scope {
         ExportScope::Selected(sequences) => {
             for &sequence in sequences {
@@ -452,7 +452,7 @@ pub fn resolve_scope(index: &ArchiveIndex, scope: &ExportScope) -> Result<ScopeI
 /// `visit` returns `false` to stop: a cancelled job must not keep reading
 /// later batches.
 fn for_each_sequence(
-    index: &ArchiveIndex,
+    index: &impl IndexRead,
     scope: &ExportScope,
     visit: &mut dyn FnMut(&[u64]) -> Result<bool>,
 ) -> Result<()> {
@@ -498,7 +498,7 @@ fn for_each_sequence(
 }
 
 fn validate_options(
-    index: &ArchiveIndex,
+    index: &impl IndexRead,
     options: &ExportOptions,
     destination: &Path,
 ) -> Result<()> {
@@ -527,7 +527,7 @@ fn validate_options(
 
 /// Reject a destination that would clobber the source or an unrelated file.
 fn prepare_destination(
-    index: &ArchiveIndex,
+    index: &impl IndexRead,
     options: &ExportOptions,
     destination: &Path,
 ) -> Result<()> {
@@ -687,7 +687,7 @@ impl Sink {
 
     fn write(
         &mut self,
-        index: &ArchiveIndex,
+        index: &impl IndexRead,
         source: &mut SourceReader,
         sequence: u64,
     ) -> std::result::Result<u64, WriteError> {
@@ -1029,7 +1029,7 @@ fn file_size(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn subject_for_report(index: &ArchiveIndex, sequence: u64) -> String {
+fn subject_for_report(index: &impl IndexRead, sequence: u64) -> String {
     match index.entry(sequence) {
         Ok(entry) => shorten(&entry.subject, 120),
         Err(_) => String::new(),
@@ -1076,7 +1076,7 @@ pub struct AttachmentReport {
 /// share a name. Decoding needs the whole message, so oversized messages are
 /// skipped with a reason rather than truncated.
 pub fn export_attachments(
-    index: &ArchiveIndex,
+    index: &impl IndexRead,
     scope: &ExportScope,
     naming: ExportNaming,
     destination: &Path,
@@ -1235,7 +1235,7 @@ fn ensure_folder(folder: &Path) -> std::io::Result<()> {
 
 /// Extract one attachment part of one message.
 pub fn extract_attachment(
-    index: &ArchiveIndex,
+    index: &impl IndexRead,
     sequence: u64,
     part_index: usize,
     destination: &Path,

@@ -8,13 +8,12 @@ use std::path::Path;
 
 use chrono::DateTime;
 use chrono::Utc;
-use redb::ReadableDatabase;
 use redb::ReadableMultimapTable;
 use serde::Serialize;
 use serde::Serializer;
 
+use crate::access::IndexRead;
 use crate::error::Result;
-use crate::index::ArchiveIndex;
 use crate::schema;
 
 /// Top senders reported by default.
@@ -78,8 +77,8 @@ struct SenderEntry<'a> {
 
 impl ArchiveStats {
     /// Compute statistics for an open archive.
-    pub fn compute(index: &ArchiveIndex) -> Result<Self> {
-        let database = index.database_for_stats();
+    pub fn compute(index: &impl IndexRead) -> Result<Self> {
+        let database = index.database();
         let transaction = database.begin_read()?;
         let ids = transaction.open_multimap_table(schema::IDS)?;
 
