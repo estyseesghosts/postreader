@@ -107,13 +107,16 @@ stored revision, and a build that is dequeued before the store still runs.
   Windows host has no Wayland/X11 development packages for a native build.
   The workspace manifest still enables GPUI's existing Wayland/X11 support;
   run the plan's Linux build on a Linux machine or CI runner.
-- **Native manual GUI acceptance.** Windowed desktop programs are not launched
-  in this workspace without asking. The four theme combinations, long URLs,
-  non-Latin prose, selection, copy, scrolling, raw mode and find highlights
-  were exercised only through the headless GPUI test harness, not by eye. Run
-  the checklist below with the user present before release acceptance.
+- **Native manual GUI acceptance — waived by the user on 2026-12-01.** The
+  user waived the visual four-theme, action-menu, selection/copy and highlight
+  pass for this repair. The headless GPUI window tests are the acceptance
+  evidence for those paths. The checks below remain unverified by eye and are
+  listed for a future release, not claimed as completed here.
 
-## Remaining manual acceptance list
+## Waived manual acceptance list
+
+These are the checks the waiver above covers. They are still worth running
+before a public release on a machine with a display.
 
 1. Open a synthetic archive on Windows and Linux; confirm the toolbar has one
    row and no menu strip.
