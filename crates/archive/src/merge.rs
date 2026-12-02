@@ -571,6 +571,12 @@ fn write_with_source_header(
     if envelope {
         out.write_all(body_line)?;
         written += body_line.len() as u64;
+        if !ended {
+            // A one-line message with no newline cannot carry a header after
+            // its envelope; terminate the envelope first.
+            out.write_all(b"\n")?;
+            written += 1;
+        }
     }
     out.write_all(b"X-Mbox-Source: ")?;
     out.write_all(label.as_bytes())?;
