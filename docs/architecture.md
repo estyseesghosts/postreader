@@ -68,8 +68,12 @@ a monotonically increasing revision; a result whose tag does not match the
 current state is dropped. Preview requests are latest-wins, and the reader
 lane coalesces the previews already queued before it decodes one. Paging
 requests are bounded by what the table is missing, not by the archive size.
-Cancellation is an atomic token checked at I/O boundaries, so a replaced or
-closed archive stops its jobs without waiting behind the queue.
+View requests are latest-wins too: the accepted view revision is recorded,
+the index lane skips queued work strictly older than it, and only a running
+view (not a preview, export or open) is cancelled to replace a search. The UI
+keeps the published view until a replacement is accepted, so a busy lane never
+blanks the list. Cancellation is an atomic token checked at I/O boundaries, so
+a replaced or closed archive stops its jobs without waiting behind the queue.
 
 `MboxStore` contains `Rc` and mutable seek state, so it stays on its worker
 thread. The archive crate owns its own read helpers instead of sending it
@@ -98,11 +102,28 @@ across threads.
 
 The query string is parsed by mboxShell's `parse_query`; no translation into
 index queries is attempted. Paged execution feeds bounded batches of decoded
-entries through mboxShell's own metadata predicate and, when `needs_body_scan`
-says so, its full-text check. This keeps OR/NOT precedence, unicode folding,
-date boundaries and free-text semantics identical by construction. The index
-is used only to narrow cheap filters and to order rows; it never decides a text
-match.
+entries through mboxShell's metadata predicate. Body groups are evaluated
+against the same readable text the reader shows (`archive::body`), so a
+`body:` or bare-word term matches HTML-only mail and does not search raw
+markup or an undecoded envelope. The upstream `SearchQuery` grammar and
+boolean precedence are preserved: each term is evaluated against its intended
+fields, and negation is applied to that evaluation, never to an OR of
+substring probes. A body the scan could not decode within its budget is
+unknown evidence: it can prove a positive match but can never complete a
+negative one, so the view reports itself as partial. The index narrows cheap
+metadata filters and orders rows; it never decides a text match.
+
+## Readable bodies
+
+`archive::body` turns the decoded alternatives from the bounded preview read
+into display text. A usable `text/plain` part wins unchanged (line endings are
+normalized to LF); only when it is absent is a decoded `text/html` part run
+through `html2text`. Conversion is bounded on both input and output, keeps
+paragraphs, lists, tables, quoted blocks and restrained link footnotes, drops
+scripts, styles and metadata, and never fetches a resource. The retained text
+and raw source are truncated on UTF-8 boundaries. The preview reports the
+source it used and any error; attachments keep their MIME part identities.
+Search uses the same function, so what matches is what the reader shows.
 
 ## Reads and truncation
 
@@ -114,11 +135,14 @@ message by checked range.
 
 ## UI
 
-The window is a Silvestris `WindowFrame` with a toolbar, a source list for
-labels, a paged message table and a reader. The table talks to a paged row
-source: a cache miss draws a stable placeholder and requests a range outside
-render. Selection identity is the message identity (archive generation plus
-sequence), never the viewport ordinal.
+The window is a Silvestris `WindowFrame` with one toolbar row, a source list
+for labels, a paged message table and a reader. There is no application menu
+strip: a Silvestris `ActionMenu` at the trailing end of the toolbar builds a
+`MenuModel` from the same command registry as the keyboard shortcuts, so
+checked, enabled and recent states come from one source. The table talks to a
+paged row source: a cache miss draws a stable placeholder and requests a range
+outside render. Selection identity is the message identity (archive generation
+plus sequence), never the viewport ordinal.
 
 Tools are sheets rather than extra windows: Archive Information, Merge
 Mailboxes, Preferences and Help share the modal session and the same

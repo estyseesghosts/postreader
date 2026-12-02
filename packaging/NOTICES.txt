@@ -25,7 +25,17 @@ Third-party components
    redistribution. Do not redistribute this build until Silvestris licensing
    is resolved. Upstream: https://github.com/estyseesghosts/silvestris
 
-4. Bundled fonts, distributed by Silvestris:
+4. Rust crates used for readable bodies:
+   * mail-parser 0.9 — Apache-2.0 OR MIT; this build uses the MIT terms.
+     Full text: licenses/mail-parser-MIT.txt.
+     Upstream: https://github.com/stalwartlabs/mail-parser
+   * html2text 0.12 — MIT License. Full text: licenses/html2text-MIT.txt.
+     Upstream: https://github.com/jugglerchris/rust-html2text
+   * encoding_rs 0.8 — Apache-2.0 OR MIT, with BSD-3-Clause for WHATWG data;
+     this build uses the MIT terms. Full text: licenses/encoding_rs-MIT.txt.
+     Upstream: https://github.com/hsivonen/encoding_rs
+
+5. Bundled fonts, distributed by Silvestris:
    * Geist Sans and Geist Mono — SIL Open Font License 1.1.
    * Go — see licenses/fonts/Go-LICENSE.txt.
    * Inter — see licenses/fonts/Inter-LICENSE.txt.

@@ -16,14 +16,16 @@ repository = "https://example.invalid/mbox-desktop"
 
 [workspace.dependencies]
 # The GUI layer. Pinned to the audited Silvestris tree; the checkout sits next
-# to this repository. Only the layers the viewer uses are compiled: files and
-# windows bring views and controls with them, and the two font families are
-# the ones the Aqua themes name (Go for UI, Source Code Pro for monospaced).
+# to this repository. Only the layers the viewer uses are compiled. Go and
+# Source Code Pro are the Aqua faces; Geist Sans and Geist Mono are the Geist
+# faces, so all four themes resolve without a fallback font.
 silvestris = { path = "../../silvestris-fidelity-main/crates/silvestris", default-features = false, features = [
     "files",
     "std-fs",
     "go",
     "source-code-pro",
+    "geist-sans",
+    "geist-mono",
 ] }
 
 # GPUI is pinned to the same Zed revision Silvestris uses. Two revisions in one

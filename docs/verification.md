@@ -1,0 +1,94 @@
+# Verification and acceptance
+
+Recorded on 2026-12-01 for the focused repair plan. This is the evidence for
+the automated checks and an explicit list of what was not run. It does not
+claim that a green build proves the native window behaves correctly.
+
+## Environment
+
+- Host: Windows, `x86_64-pc-windows-gnu`, Rust 1.98 toolchain from
+  `rust-toolchain.toml`.
+- Silvestris: `47160066f7c4856cebe420598b22784cfa0b3af8` (unchanged).
+- GPUI: Zed `6b720973027999bae402df23d469026f4cced988` (unchanged).
+- mboxShell: path dependency at the revision in `docs/dependencies.md`
+  (unchanged).
+
+## Automated checks
+
+| Check | Command | Result |
+|---|---|---|
+| Formatting | `cargo fmt --all -- --check` | pass |
+| Lints | `cargo clippy --workspace --all-targets -- -D warnings` | pass |
+| Tests | `cargo test --workspace` | pass (see counts below) |
+| Release build | `cargo build --release -p mbox-desktop` | pass |
+| Headless dependency graph | `bash scripts/check-headless.sh` | `headless check passed` |
+| Portable package | `scripts/package-windows.ps1` | pass, `dist/mbox-desktop-0.1.0-windows-x64.zip` |
+
+Package checks performed by the script and re-inspected:
+
+- PE optional-header subsystem is `IMAGE_SUBSYSTEM_WINDOWS_GUI` (2), so no
+  console window opens.
+- The archive contains `mbox-desktop.exe`, `README-WINDOWS.txt`,
+  `NOTICES.txt`, the mbox-desktop, mboxShell, GPUI, mail-parser, html2text and
+  encoding_rs licence texts, plus the bundled font licences under
+  `licenses/fonts/` including Geist Sans and Geist Mono.
+
+Test binaries and what they cover:
+
+- `mbox-archive` unit tests: body presentation, preview, schema, service state,
+  query evaluation, merge, export helpers (39 tests).
+- `mbox-archive/tests/export.rs` (18), `merge.rs` (6), `preview.rs` (7),
+  `search.rs` (7), `search_parity.rs` (7), `service.rs` (11),
+  `immutable.rs` (1).
+- `mbox-viewer` unit tests (8) and `session.rs` (3).
+- `mbox-desktop/tests/window.rs` (12): open, selection and preview, search via
+  the real field, Search after focus loss, marks/bookmarks/threading, export,
+  empty/error state, information, merge and preferences sheets, action menu,
+  immediate theme switching during a preview and a search, and source
+  immutability across theme changes.
+
+`immutable.rs` computes the source SHA-256 before and after opening, six
+search routes (metadata, readable body, bare word, attachment filter), preview
+and raw-page reads, a cancelled search, an EML export, and a forced cache
+rebuild; the digest must be unchanged.
+
+## Fixed defect worth naming
+
+The window tests exposed an intermittent missing first view. `ServiceHandle`
+submitted a `BuildView` and then stored its revision, while the index lane
+compared the dequeued revision with `!=` against the stored value. If the lane
+dequeued between those two steps it skipped the newest request and no view was
+ever published. The lane now skips only requests strictly older than the
+stored revision, and a build that is dequeued before the store still runs.
+`tests/window.rs` exercises this through repeated open/search cycles.
+
+## Not executed
+
+- **Linux build.** No usable Linux environment is available on this host. The
+  WSL distribution is registered but its virtual disk fails to attach, and the
+  Windows host has no Wayland/X11 development packages for a native build.
+  The workspace manifest still enables GPUI's existing Wayland/X11 support;
+  run the plan's Linux build on a Linux machine or CI runner.
+- **Native manual GUI acceptance.** Windowed desktop programs are not launched
+  in this workspace without asking. The four theme combinations, long URLs,
+  non-Latin prose, selection, copy, scrolling, raw mode and find highlights
+  were exercised only through the headless GPUI test harness, not by eye.
+- **Large-mailbox RSS and latency measurement.** No realistic large archive
+  was supplied, and no live mailbox or live cache was used. Memory bounds are
+  structural (bounded previews, paged rows, streaming export, one-message
+  body scans); they were not re-measured on an 8 GiB machine for this change.
+
+## Remaining manual acceptance list
+
+1. Open a synthetic archive on Windows and Linux; confirm the toolbar has one
+   row and no menu strip.
+2. Walk the Action menu with the keyboard: open, traverse, check/disabled
+   states, dismiss with Escape and an outside click, dispatch one command once.
+3. Read plain, HTML-only, quoted-printable, base64, Windows-1252 and forwarded
+   messages in all four theme combinations; verify wrapping, long URLs,
+   non-Latin text, selection and copy.
+4. Run metadata, sender, subject, body and combined searches; confirm stale
+   results never replace a newer query and that an undecodable body is shown
+   as partial.
+5. Switch Aqua/Geist and Light/Dark while a preview and a search are live;
+   restart and confirm the saved theme and all unrelated settings survive.

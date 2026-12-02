@@ -25,6 +25,14 @@ generic paged table and this viewer can be reviewed together.
 | `tempfile` | tests and atomic staging |
 | `tracing` | structured diagnostics |
 | `dirs` | configuration and cache directories |
+| `mail-parser` 0.9 (Apache-2.0 OR MIT) | decoded MIME parts for the readable-body path, used with the fork's parser |
+| `html2text` 0.12 (MIT) | bounded HTML-only alternative conversion |
+| `encoding_rs` 0.8 (Apache-2.0 OR MIT, BSD-3-Clause) | declared charset decoding for MIME text |
+
+Silvestris is compiled with `go`, `source-code-pro`, `geist-sans` and
+`geist-mono` so the Aqua and Geist families resolve to bundled fonts on a clean
+portable installation. Enabling those features does not change the pinned
+Silvestris revision or its code.
 
 No HTTP, webview, scripting or mail-client crate is present. The release
 dependency graph must not contain `ratatui`, `crossterm` or CLI-only crates;

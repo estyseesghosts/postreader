@@ -3016,6 +3016,18 @@ impl AppView {
         if has(menu_ids::BRING_ALL_TO_FRONT) {
             entries.push(command(menu_ids::BRING_ALL_TO_FRONT));
         }
+        let windows: Vec<MenuEntry> = registry
+            .descriptors()
+            .iter()
+            .filter(|descriptor| descriptor.id.as_str().starts_with(menu_ids::WINDOW_ITEM))
+            .map(|descriptor| MenuEntry::Command(descriptor.id.clone()))
+            .collect();
+        if !windows.is_empty() {
+            entries.push(MenuEntry::Submenu {
+                label: "Windows".into(),
+                entries: windows,
+            });
+        }
 
         entries.push(MenuEntry::Separator);
         if has(menu_ids::PREFERENCES) {
@@ -3594,8 +3606,26 @@ fn help_sections() -> Vec<DetailsSection> {
                 "after:2024-01-01   before:2025-01-01   size:>1mb   size:<5mb".into(),
                 "A leading - excludes a term; OR joins terms; quotes match an exact phrase.".into(),
                 "A space is an implicit AND. Date, size and has: filters always combine with AND.".into(),
+                "The Filters button fills From, Subject and Message contents for you; filled \
+                 fields always combine with AND and use the same grammar as typed terms."
+                    .into(),
                 "Metadata searches run while you type; body and bare-word searches wait for Enter \
-                 because they scan the archive."
+                 or Search because they scan the archive. A message that cannot be decoded within \
+                 its budget makes the scan partial, never a complete no-match."
+                    .into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Toolbar, action menu and appearance",
+            vec![
+                "The Action control at the trailing end of the toolbar holds Open, Open Recent, \
+                 Close, Reopen, Export, Extract Attachments, Merge, view and layout choices, marks \
+                 and bookmarks, Archive Information, Rebuild Index, Clear Cache, Appearance, Find, \
+                 window commands, Preferences and Help. It works with or without an open archive."
+                    .into(),
+                "Appearance offers Aqua or Geist, and Light, Dark or Follow System. A change applies \
+                 to this window at once and is saved for the next launch; the archive, preview, \
+                 search and selection stay in place."
                     .into(),
             ],
         ),

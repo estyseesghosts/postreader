@@ -9,12 +9,20 @@ bookmark and export its messages. It is not a mail client: there are no
 accounts, no network features, no import, and the source archive is never
 modified.
 
+The reader presents decoded text: a usable `text/plain` alternative wins, and
+HTML-only mail is converted to readable text with a real parser. The original
+bytes stay reachable through Raw Source and original-format export.
+
+The window has one toolbar row and no menu strip. Open, recent archives,
+export, marks, layout, archive tools, Appearance (Aqua/Geist, Light/Dark/Follow
+System), Preferences and Help live in the Action control at the trailing end.
+
 ## Layout
 
 ```text
 crates/archive   headless disk index, reads, search, threads, export
-crates/viewer    presentation state and row formatting
-crates/desktop   GPUI window, menus, toolbar and views
+crates/viewer    presentation state, row formatting and filter terms
+crates/desktop   GPUI window, toolbar action menu and views
 ```
 
 `postreader.md` is the product and implementation plan. `docs/parity.md` maps
@@ -63,3 +71,14 @@ mbox-desktop [path/to/archive.mbox]
 Opening a mailbox builds a per-user cache index the first time. Later opens
 validate the source fingerprint and reuse it. See `docs/limitations.md` for
 the bounded preview and export behaviour on oversized messages.
+
+## Searching
+
+Type a bare word to match sender, subject and readable message contents, or
+use the existing grammar (`from:`, `subject:`, `body:`, dates, sizes, `OR`,
+negation and quoted phrases). The Filters panel fills the same terms without
+requiring syntax, and filled fields combine with AND. Metadata searches run
+after a short pause; body and bare-word searches run on Enter or Search because
+they scan the archive. Replacing a search cancels what it supersedes, and only
+the latest accepted view is published. A decoded-body miss is reported as
+partial rather than as a complete negative.

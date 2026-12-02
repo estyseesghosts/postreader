@@ -7,8 +7,10 @@ You can pass an archive on the command line:
 
     mbox-desktop.exe "C:\Mail\archive.mbox"
 
-or double-click the executable and use File > Open, or drag an .mbox file onto
-the window. Recent files are kept in the File menu.
+or double-click the executable and choose Open in the Action menu at the right
+end of the toolbar, or drag an .mbox file onto the window. Recent archives are
+kept in that menu, which also holds export, marks, Appearance (Aqua or Geist,
+light or dark), Preferences and Help. There is no separate menu bar.
 
 Requirements
 ------------

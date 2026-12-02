@@ -114,8 +114,30 @@ fn wait_for_row(
                 view.drain_once(cx);
             });
         });
-        cx.run_until_parked();
+        // Row bounds only exist after a frame; keep drawing while the page or
+        // the replacement view is still arriving.
+        draw(cx);
         if cx.debug_bounds(id).is_some() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn wait_for_preview(view: &gpui::Entity<AppView>, cx: &mut gpui::VisualTestContext) -> bool {
+    let deadline = Instant::now() + DEADLINE;
+    while Instant::now() < deadline {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.drain_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        if cx.read(|cx| {
+            let reader = view.read(cx).reader().clone();
+            reader.read(cx).preview().is_some()
+        }) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -658,9 +680,10 @@ fn the_action_menu_opens_without_an_archive() {
 #[test]
 fn theme_commands_apply_immediately_and_persist() {
     let _guard = serial();
-    let fixture = Fixture::new(1);
+    let fixture = Fixture::new(3);
     let mut app = TestAppContext::single();
     install_theme(&mut app);
+    let original = std::fs::read(&fixture.source).expect("source bytes");
     let source = fixture.source.clone();
     let cache = fixture.cache();
     let settings = fixture.settings();
@@ -670,13 +693,31 @@ fn theme_commands_apply_immediately_and_persist() {
         AppView::new(window, session, settings, Some(source), cx)
     });
     cx.run_until_parked();
-    draw(cx);
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 3), "the archive opened");
+    assert!(
+        wait_for_row(&view, cx, "table-row-0"),
+        "the first page is laid out"
+    );
+
+    // Select a message and load its preview; a family and appearance switch
+    // must leave both the message and its place in the window alone.
+    view.update(cx, |view, cx| view.select_row(0, cx));
+    assert!(wait_for_preview(&view, cx), "the selected preview arrived");
 
     view.update(cx, |view, cx| {
         view.set_theme_family(ThemeFamily::Geist, cx);
         view.set_appearance(Some(Appearance::Dark), cx);
     });
     draw(cx);
+    assert!(
+        cx.read(|cx| {
+            let reader = view.read(cx).reader().clone();
+            reader.read(cx).preview().is_some()
+        }),
+        "the selected preview survived the switch"
+    );
     assert_eq!(
         cx.read(|cx| cx.theme().id.family),
         ThemeFamily::Geist,
@@ -696,6 +737,19 @@ fn theme_commands_apply_immediately_and_persist() {
         }
     );
 
+    // Narrow the results, select within them, and switch again while both a
+    // search and a preview are live.
+    view.update(cx, |view, cx| {
+        view.run_search("subject:Message 1", false, cx)
+    });
+    assert!(wait_for_rows(&view, cx, 1), "the search narrowed the view");
+    assert!(
+        wait_for_row(&view, cx, "table-row-1"),
+        "the narrowed page is laid out"
+    );
+    view.update(cx, |view, cx| view.select_row(0, cx));
+    assert!(wait_for_preview(&view, cx), "the narrowed preview arrived");
+
     // A preferences sheet opened before the theme changed must not restore an
     // old draft when it saves its unrelated fields.
     cx.update(|window, cx| {
@@ -707,9 +761,26 @@ fn theme_commands_apply_immediately_and_persist() {
         view.set_appearance(Some(Appearance::Light), cx);
     });
     draw(cx);
+    assert_eq!(
+        cx.read(|cx| view.read(cx).message_count()),
+        1,
+        "the published search result survived the second switch"
+    );
+    assert!(
+        cx.read(|cx| {
+            let reader = view.read(cx).reader().clone();
+            reader.read(cx).preview().is_some()
+        }),
+        "the selected preview survived the second switch"
+    );
     let saved = Settings::load(&settings_path);
     assert_eq!(saved.value().theme.family, ThemeFamily::Aqua);
     assert_eq!(saved.value().theme.appearance, Some(Appearance::Light));
+    assert_eq!(
+        std::fs::read(&fixture.source).expect("source bytes"),
+        original,
+        "browsing, searching and switching themes left the source untouched"
+    );
 }
 
 #[test]
