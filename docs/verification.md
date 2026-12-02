@@ -52,6 +52,44 @@ search routes (metadata, readable body, bare word, attachment filter), preview
 and raw-page reads, a cancelled search, an EML export, and a forced cache
 rebuild; the digest must be unchanged.
 
+## Large-archive measurement
+
+The harness is `crates/archive/examples/large_bench.rs`, driven by
+`scripts/measure-large-archive.ps1`. It generates a synthetic archive in a
+fresh temporary directory, measures the headless paths, and deletes the
+archive and cache. Peak working set is sampled from outside the process, so no
+`unsafe` Win32 call is added.
+
+Command (100,000 messages):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\measure-large-archive.ps1 -Messages 100000
+```
+
+Host: Windows 11 Pro, AMD Ryzen AI MAX+ 395 (16 cores, 32 threads), 59.6 GiB
+RAM, release build. This is not an 8 GiB machine; the measured working set is
+far below that bound, but the exact peak would need re-measuring on constrained
+hardware.
+
+| Phase | Time | Result |
+|---|---|---|
+| Generate 100,000 messages | 402 ms | 109,177,499 bytes (104 MiB) |
+| Cold open and index build | 3,499 ms | 100,000 messages |
+| Metadata search (`subject:invoice`) | 276 ms | 2,000 rows, 100-row first page |
+| Cold body search (`body:"contract signed"`) | 1,578 ms | 1,031 rows, not truncated |
+| First preview | <1 ms | 950 characters |
+| Middle preview | <1 ms | 815 characters |
+| Rapid A-to-B replacement (worker service) | 1,559 ms | B published with 720 rows |
+| Forced cache rebuild | 3,969 ms | 100,000 messages |
+| Peak working set | — | 82.5 MiB |
+
+The replacement test submits `body:"incident alpha"` and then immediately
+`body:"incident beta"` through the real `ArchiveService` and waits for B. The
+elapsed time is one body scan, not two, and the published view is B; A was
+cancelled rather than allowed to win. Peak working set stays below the size of
+the archive, so retention is not proportional to total body text or result
+count.
+
 ## Fixed defect worth naming
 
 The window tests exposed an intermittent missing first view. `ServiceHandle`
@@ -72,11 +110,8 @@ stored revision, and a build that is dequeued before the store still runs.
 - **Native manual GUI acceptance.** Windowed desktop programs are not launched
   in this workspace without asking. The four theme combinations, long URLs,
   non-Latin prose, selection, copy, scrolling, raw mode and find highlights
-  were exercised only through the headless GPUI test harness, not by eye.
-- **Large-mailbox RSS and latency measurement.** No realistic large archive
-  was supplied, and no live mailbox or live cache was used. Memory bounds are
-  structural (bounded previews, paged rows, streaming export, one-message
-  body scans); they were not re-measured on an 8 GiB machine for this change.
+  were exercised only through the headless GPUI test harness, not by eye. Run
+  the checklist below with the user present before release acceptance.
 
 ## Remaining manual acceptance list
 
