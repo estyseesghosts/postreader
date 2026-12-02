@@ -2,7 +2,8 @@ mbox-desktop notices
 ====================
 
 mbox-desktop is a native reader for existing MBOX archives. Its own source is
-MIT-licensed; the copyright holder is the mbox-desktop author.
+MIT-licensed; the copyright holder is the mbox-desktop author. Full text:
+licenses/mbox-desktop-MIT.txt.
 
 Third-party components
 ----------------------
