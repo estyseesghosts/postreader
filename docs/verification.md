@@ -22,7 +22,7 @@ claim that a green build proves the native window behaves correctly.
 | Tests | `cargo test --workspace` | pass (see counts below) |
 | Release build | `cargo build --release -p mbox-desktop` | pass |
 | Headless dependency graph | `bash scripts/check-headless.sh` | `headless check passed` |
-| Portable package | `scripts/package-windows.ps1` | pass, `dist/mbox-desktop-0.1.0-windows-x64.zip` |
+| Portable package | `scripts/package-windows.ps1` | pass, `dist/mbox-desktop-0.0.1-windows-x64.zip` |
 
 Package checks performed by the script and re-inspected:
 

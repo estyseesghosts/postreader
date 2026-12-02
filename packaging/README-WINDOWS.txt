@@ -1,4 +1,4 @@
-mbox-desktop 0.1.0 — portable Windows x64
+mbox-desktop 0.0.1 — portable Windows x64
 =========================================
 
 Run mbox-desktop.exe. It is a GUI application; no console window opens.

@@ -3173,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "mbox-archive"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -3197,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "mbox-desktop"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3216,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "mbox-viewer"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "chrono",
  "mbox-archive",
