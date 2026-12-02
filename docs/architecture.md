@@ -56,7 +56,8 @@ Three lanes, each on its own thread and each holding its own handle:
 - the reader lane holds a read-only handle and answers pages, previews and raw
   pages, so a long search never delays the message the user selected;
 - the background lane holds another read-only handle for export and
-  statistics, with room for one running job and one waiting.
+  statistics, with room for one running job and one waiting. Merging runs on
+  the same lane but needs no open archive: it reads its own inputs.
 
 The cache is opened in redb's multi-writer mode so the read-only handles can
 share the file with the live writer. Every handle is created and dropped on the
@@ -87,6 +88,11 @@ across threads.
 - Exports stream per message and report per-message failure. Conversion formats
   that need the whole message are refused above a documented bound; EML, MBOX
   and Maildir stream instead.
+- A merge streams one message at a time and keeps duplicate evidence in a
+  temporary redb table under the app cache, so its memory does not grow with
+  the number of messages. The output is renamed into place only on success.
+- Statistics stream the index tables; the result holds only fixed aggregates
+  and the top senders, and is never recomputed per frame.
 
 ## Search
 
@@ -113,3 +119,8 @@ labels, a paged message table and a reader. The table talks to a paged row
 source: a cache miss draws a stable placeholder and requests a range outside
 render. Selection identity is the message identity (archive generation plus
 sequence), never the viewport ordinal.
+
+Tools are sheets rather than extra windows: Archive Information, Merge
+Mailboxes, Preferences and Help share the modal session and the same
+Silvestris controls. Destructive actions (rebuild, clear cache) ask first, and
+cache removal is limited to paths under the application's cache directory.

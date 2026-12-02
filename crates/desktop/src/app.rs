@@ -18,6 +18,7 @@ use gpui::prelude::*;
 use gpui::px;
 use gpui::size;
 use gpui::AnyElement;
+use gpui::AnyWindowHandle;
 use gpui::App;
 use gpui::Bounds;
 use gpui::Context;
@@ -28,8 +29,10 @@ use gpui::Focusable;
 use gpui::SharedString;
 use gpui::Task;
 use gpui::Window;
+use mbox_archive::preview::ReadOptions;
 use mbox_archive::query_needs_body_scan;
 use mbox_archive::query_problems;
+use mbox_archive::ArchiveStats;
 use mbox_archive::Direction;
 use mbox_archive::ExportFormat;
 use mbox_archive::ExportNaming;
@@ -101,12 +104,22 @@ use silvestris::standard_menus::StandardMenus;
 use silvestris::standard_windows::AppMetadata;
 use silvestris::ActiveTheme;
 
+use crate::details::DetailsEvent;
+use crate::details::DetailsSection;
+use crate::details::DetailsSheet;
 use crate::export::ExportDialog;
 use crate::export::ExportEvent;
+use crate::merge::MergeDialog;
+use crate::merge::MergeEvent;
+use crate::preferences::PreferencesEvent;
+use crate::preferences::PreferencesSheet;
 use crate::reader::ReaderEvent;
 use crate::reader::ReaderView;
+use crate::settings::DirectionPreference;
 use crate::settings::LayoutMode;
+use crate::settings::NamingPreference;
 use crate::settings::Settings;
+use crate::settings::SortPreference;
 
 /// Command context that owns the window's key bindings.
 pub const CONTEXT: &str = "MboxReader";
@@ -131,8 +144,16 @@ pub mod ids {
     pub const EXPORT_RESULTS: &str = "file.export-results";
     /// Export the whole archive.
     pub const EXPORT_ALL: &str = "file.export-all";
+    /// Merge several mailboxes into one.
+    pub const MERGE: &str = "file.merge";
     /// Extract every attachment in the current results.
     pub const EXTRACT_ATTACHMENTS: &str = "tools.attachments";
+    /// Show archive information.
+    pub const INFORMATION: &str = "tools.information";
+    /// Rebuild the index from the source.
+    pub const REBUILD: &str = "tools.rebuild";
+    /// Delete this archive's app-owned cache after closing it.
+    pub const CLEAR_CACHE: &str = "tools.clear-cache";
     /// Group messages into conversation threads.
     pub const THREADED: &str = "view.threaded";
     /// Show only marked messages.
@@ -344,6 +365,9 @@ pub struct AppView {
     within_view: Option<u64>,
     search_debounce: Option<Task<()>>,
     export_subscription: Option<gpui::Subscription>,
+    details_subscription: Option<gpui::Subscription>,
+    merge_subscription: Option<gpui::Subscription>,
+    preferences_subscription: Option<gpui::Subscription>,
     filters: FilterFields,
     filters_open: bool,
     filter_attachments: bool,
@@ -355,6 +379,10 @@ pub struct AppView {
     status: SharedString,
     last_error: Option<String>,
     focus: FocusHandle,
+    window_handle: AnyWindowHandle,
+    pending_cache_clear: Option<PathBuf>,
+    statistics: Option<Box<ArchiveStats>>,
+    stats_pending: bool,
     pump: Task<()>,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -369,6 +397,9 @@ impl AppView {
         initial: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut session = session;
+        session.set_preview_options(preview_read_options(settings.preview_budget_mb()));
+        let date_format: SharedString = settings.value().date_format.clone().into();
         let row_height = cx.theme().metrics.table_row_height;
         let metadata = AppMetadata::new("mbox", env!("CARGO_PKG_VERSION"))
             .copyright("An archive reader, not a mail client.");
@@ -381,8 +412,13 @@ impl AppView {
                 MenuEntry::Command(CommandId::new(ids::EXPORT_MARKED)),
                 MenuEntry::Command(CommandId::new(ids::EXPORT_RESULTS)),
                 MenuEntry::Command(CommandId::new(ids::EXPORT_ALL)),
+                MenuEntry::Command(CommandId::new(ids::MERGE)),
                 MenuEntry::Separator,
                 MenuEntry::Command(CommandId::new(ids::EXTRACT_ATTACHMENTS)),
+                MenuEntry::Separator,
+                MenuEntry::Command(CommandId::new(ids::INFORMATION)),
+                MenuEntry::Command(CommandId::new(ids::REBUILD)),
+                MenuEntry::Command(CommandId::new(ids::CLEAR_CACHE)),
             ])
             .view(vec![
                 MenuEntry::Command(CommandId::new(ids::SIDEBAR)),
@@ -403,6 +439,7 @@ impl AppView {
         let models = menus.models(commands.read(cx), cx);
         let menu_bar = cx.new(|cx| MenuBar::new(models, commands.clone(), window, cx));
         let focus = cx.focus_handle();
+        let window_handle = window.window_handle();
 
         let keys = Rc::new(RefCell::new(RowKeys::default()));
         let key_source = keys.clone();
@@ -411,7 +448,7 @@ impl AppView {
         let bookmarks: Rc<RefCell<BTreeSet<u64>>> = Rc::new(RefCell::new(BTreeSet::new()));
         let table = {
             let rows = rows.clone();
-            let columns = message_columns(&marks, &bookmarks);
+            let columns = message_columns(&marks, &bookmarks, date_format.clone());
             let store: Rc<dyn ColumnStore> = Rc::new(MemoryColumns::default());
             cx.new(|cx| {
                 let mut table = TableView::paged(rows, columns, cx);
@@ -424,7 +461,7 @@ impl AppView {
         };
 
         let counts: Rc<RefCell<BTreeMap<String, usize>>> = Rc::new(RefCell::new(BTreeMap::new()));
-        let reader = cx.new(|cx| ReaderView::new(window, cx));
+        let reader = cx.new(|cx| ReaderView::new(window, date_format, cx));
         let search = cx.new(|cx| {
             let mut field = TextField::new(window, cx);
             field.set_size(ControlSize::Small, cx);
@@ -464,6 +501,8 @@ impl AppView {
             });
         }
 
+        let initial_sort = sort_from_preference(settings.value().default_sort);
+        let initial_direction = direction_from_preference(settings.value().default_direction);
         let mut view = Self {
             session,
             settings,
@@ -491,17 +530,24 @@ impl AppView {
             within_view: None,
             search_debounce: None,
             export_subscription: None,
+            details_subscription: None,
+            merge_subscription: None,
+            preferences_subscription: None,
             filters,
             filters_open: false,
             filter_attachments: false,
             view_total: 0,
             selected_count: 0,
-            sort: SortKey::Date,
-            direction: Direction::Descending,
+            sort: initial_sort,
+            direction: initial_direction,
             lead: None,
             status: "No archive open".into(),
             last_error: None,
             focus,
+            window_handle,
+            pending_cache_clear: None,
+            statistics: None,
+            stats_pending: false,
             pump: Task::ready(()),
             _subscriptions: Vec::new(),
         };
@@ -589,6 +635,15 @@ impl AppView {
         });
         let extract_attachments =
             cx.listener(|view, _: &CommandId, window, cx| view.extract_attachments(window, cx));
+        let information =
+            cx.listener(|view, _: &CommandId, window, cx| view.show_information(window, cx));
+        let rebuild =
+            cx.listener(|view, _: &CommandId, window, cx| view.confirm_rebuild(window, cx));
+        let clear_cache =
+            cx.listener(|view, _: &CommandId, window, cx| view.clear_cache(window, cx));
+        let merge = cx.listener(|view, _: &CommandId, window, cx| view.merge_mailboxes(window, cx));
+        let preferences =
+            cx.listener(|view, _: &CommandId, window, cx| view.open_preferences(window, cx));
         self.commands.update(cx, |registry, cx| {
             Self::add_command(
                 registry,
@@ -728,6 +783,36 @@ impl AppView {
                 extract_attachments,
                 cx,
             );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::INFORMATION, "Archive Information\u{2026}"),
+                information,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::REBUILD, "Rebuild Index\u{2026}"),
+                rebuild,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::CLEAR_CACHE, "Clear Cache"),
+                clear_cache,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::MERGE, "Merge Mailboxes\u{2026}"),
+                merge,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(menu_ids::PREFERENCES, "Preferences\u{2026}"),
+                preferences,
+                cx,
+            );
         });
         self.menus.install(&self.commands, cx);
         self.sync_recent(cx);
@@ -758,6 +843,24 @@ impl AppView {
     #[must_use]
     pub fn selected_count(&self) -> usize {
         self.selected_count
+    }
+
+    /// The status line as currently composed.
+    #[must_use]
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    /// The last error that was shown in the status line.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Whether archive statistics have been computed for the open archive.
+    #[must_use]
+    pub fn has_information(&self) -> bool {
+        self.statistics.is_some()
     }
 
     /// The reader pane.
@@ -886,11 +989,13 @@ impl AppView {
                 *self.bookmarks.borrow_mut() = bookmarks;
                 self.list_only = None;
                 self.view_total = info.message_count;
-                self.sort = SortKey::Date;
-                self.direction = Direction::Descending;
+                self.sort = sort_from_preference(self.settings.value().default_sort);
+                self.direction = direction_from_preference(self.settings.value().default_direction);
                 self.lead = None;
                 self.selected_count = 0;
                 self.last_error = None;
+                self.statistics = None;
+                self.stats_pending = false;
                 self.rows.update(cx, |rows, cx| {
                     rows.clear_selection();
                     rows.set_shape(0, 0);
@@ -929,6 +1034,9 @@ impl AppView {
                 });
                 self.rebuild_sources(cx);
                 self.status = "No archive open".into();
+                if let Some(path) = self.pending_cache_clear.take() {
+                    self.finish_cache_clear(&path);
+                }
             }
             SessionUpdate::ViewBuilt(view) => {
                 let count = usize::try_from(view.total).unwrap_or(usize::MAX);
@@ -1013,7 +1121,30 @@ impl AppView {
             SessionUpdate::Exported(report) => {
                 self.status = report.summary().into();
             }
-            SessionUpdate::Statistics(_) => {}
+            SessionUpdate::Statistics(stats) => {
+                self.statistics = Some(stats);
+                if self.stats_pending {
+                    self.stats_pending = false;
+                    let handle = self.window_handle;
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |root, window, cx| {
+                            if let Ok(view) = root.downcast::<AppView>() {
+                                view.update(cx, |view, cx| view.present_information(window, cx));
+                            }
+                        });
+                    });
+                }
+            }
+            SessionUpdate::Merged(report) => {
+                self.status = report.summary().into();
+            }
+            SessionUpdate::MergeProgress(progress) => {
+                self.status = progress_line(&progress).into();
+            }
+            SessionUpdate::MergeFailed(message) => {
+                self.last_error = Some(message.clone());
+                self.status = message.into();
+            }
         }
         cx.notify();
     }
@@ -1820,6 +1951,286 @@ impl AppView {
         }
     }
 
+    pub fn show_information(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.statistics.is_some() {
+            self.present_information(window, cx);
+            return;
+        }
+        self.stats_pending = true;
+        match self.session.request_statistics() {
+            Ok(()) => self.status = "Computing archive information\u{2026}".into(),
+            Err(error) => {
+                self.stats_pending = false;
+                self.report_session(error, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn present_information(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(stats) = self.statistics.clone() else {
+            return;
+        };
+        let intro = format!("{} \u{00b7} {} messages", stats.path, stats.message_count);
+        let sections = information_sections(&stats);
+        let session = cx.new(|_| ModalSession::new(ModalScope::Application));
+        let sheet_view = cx.new(|_| DetailsSheet::new(intro, sections, true, session.clone()));
+        self.details_subscription = Some(cx.subscribe_in(
+            &sheet_view,
+            window,
+            |view, _, event: &DetailsEvent, window, cx| view.details_event(event, window, cx),
+        ));
+        let content = sheet_view.clone();
+        let sheet = Sheet::new(
+            "Archive Information",
+            640.0,
+            session,
+            move |_, _| content.clone().into_any_element(),
+            cx,
+        );
+        if !sheet::present(window.window_handle(), sheet, cx) {
+            self.status = "Close the open sheet first.".into();
+            cx.notify();
+        }
+    }
+
+    fn details_event(&mut self, event: &DetailsEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(stats) = self.statistics.clone() else {
+            return;
+        };
+        let (extension, content) = match event {
+            DetailsEvent::SaveJson => match serde_json::to_string_pretty(stats.as_ref()) {
+                Ok(json) => ("json", json),
+                Err(error) => {
+                    self.status = format!("Statistics could not be encoded: {error}").into();
+                    cx.notify();
+                    return;
+                }
+            },
+            DetailsEvent::SaveCsv => ("csv", stats.to_csv(',')),
+        };
+        let source = PathBuf::from(&stats.path);
+        let name = mbox_archive::stats::default_statistics_name(&source, extension);
+        let provider = Rc::new(StdFsProvider::new());
+        let app = cx.entity();
+        let extension = extension.to_string();
+        SavePanel::new(provider)
+            .name(name)
+            .confirmation_label("Save")
+            .allowed_types(vec![extension.as_str()])
+            .on_finish(move |outcome, cx| {
+                let Some(path) = outcome.first_path().cloned() else {
+                    return;
+                };
+                let result = std::fs::write(&path, content.as_bytes());
+                app.update(cx, |view, cx| {
+                    view.status = match result {
+                        Ok(()) => format!("Saved statistics to {}", path.display()).into(),
+                        Err(error) => format!("Statistics were not saved: {error}").into(),
+                    };
+                    cx.notify();
+                });
+            })
+            .run_modal(window, cx);
+    }
+
+    fn confirm_rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity();
+        Alert::new("Rebuild Index")
+            .message("Scan the mailbox again and replace its cached index?")
+            .informative(
+                "The current index stays in use until the new one is complete, and the \
+                 original mailbox is only read. Bookmarks are kept; session marks are cleared.",
+            )
+            .button(AlertButton::new("rebuild-cancel", "Cancel").role(AlertRole::Cancel))
+            .button(AlertButton::new("rebuild", "Rebuild").role(AlertRole::Default))
+            .on_result(move |result, _, cx| {
+                if result.choice.as_deref() == Some("rebuild") {
+                    app.update(cx, |view, cx| {
+                        match view.session.rebuild() {
+                            Ok(_) => {
+                                view.status = "Rebuilding the index\u{2026}".into();
+                                view.statistics = None;
+                                view.stats_pending = false;
+                            }
+                            Err(error) => view.report_session(error, cx),
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .window_title("mbox")
+            .run_modal(window, cx);
+    }
+
+    fn clear_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.session.cache_root().to_path_buf();
+        let (target, source) = match self.session.archive() {
+            Some(archive) => (
+                archive
+                    .cache_path
+                    .parent()
+                    .map_or_else(|| archive.cache_path.clone(), Path::to_path_buf),
+                Some(archive.source.display().to_string()),
+            ),
+            None => (root.clone(), None),
+        };
+        let bytes = directory_size(&target);
+        let message = match &source {
+            Some(source) => format!(
+                "Delete the cached index for {source}? {} of app-owned cache will be removed.",
+                format::size_label(bytes)
+            ),
+            None => format!(
+                "Delete every app-owned cached index? {} will be removed.",
+                format::size_label(bytes)
+            ),
+        };
+        let app = cx.entity();
+        let target_for_result = target.clone();
+        Alert::new("Clear Cache")
+            .message(message)
+            .informative(
+                "Only files under the application's cache directory are removed. \
+                 The mailbox and any exported files are never touched.",
+            )
+            .button(AlertButton::new("cache-cancel", "Cancel").role(AlertRole::Cancel))
+            .button(AlertButton::new("cache-clear", "Clear Cache").role(AlertRole::Destructive))
+            .no_default()
+            .on_result(move |result, _, cx| {
+                if result.choice.as_deref() == Some("cache-clear") {
+                    let target = target_for_result.clone();
+                    app.update(cx, |view, cx| view.begin_cache_clear(target, cx));
+                }
+            })
+            .window_title("mbox")
+            .run_modal(window, cx);
+    }
+
+    fn begin_cache_clear(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        let root = self.session.cache_root().to_path_buf();
+        if !target.starts_with(&root) {
+            self.status = "That folder is not part of the application cache.".into();
+            cx.notify();
+            return;
+        }
+        if self.session.generation().is_some() {
+            self.pending_cache_clear = Some(target);
+            if let Err(error) = self.session.close() {
+                self.pending_cache_clear = None;
+                self.report_session(error, cx);
+            } else {
+                self.status = "Closing the archive to clear its cache\u{2026}".into();
+                cx.notify();
+            }
+        } else {
+            self.finish_cache_clear(&target);
+            cx.notify();
+        }
+    }
+
+    fn finish_cache_clear(&mut self, target: &Path) {
+        let root = self.session.cache_root();
+        if !target.starts_with(root) {
+            self.status = "That folder is not part of the application cache.".into();
+            return;
+        }
+        let result = if target.is_dir() {
+            std::fs::remove_dir_all(target)
+        } else if target.exists() {
+            std::fs::remove_file(target)
+        } else {
+            Ok(())
+        };
+        self.status = match result {
+            Ok(()) => "Cleared the cached index.".into(),
+            Err(error) => format!("The cache was not cleared: {error}").into(),
+        };
+        self.statistics = None;
+        self.stats_pending = false;
+    }
+
+    pub fn merge_mailboxes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self.session.archive().map(|archive| archive.source.clone());
+        let session = cx.new(|_| ModalSession::new(ModalScope::Application));
+        let dialog = cx.new(|_| MergeDialog::new(initial, session.clone()));
+        self.merge_subscription = Some(cx.subscribe(&dialog, |view, _, event: &MergeEvent, cx| {
+            view.merge_event(event, cx)
+        }));
+        let content = dialog.clone();
+        let sheet = Sheet::new(
+            "Merge Mailboxes",
+            620.0,
+            session,
+            move |_, _| content.clone().into_any_element(),
+            cx,
+        );
+        if !sheet::present(window.window_handle(), sheet, cx) {
+            self.status = "Close the open sheet before merging.".into();
+            cx.notify();
+        }
+    }
+
+    fn merge_event(&mut self, event: &MergeEvent, cx: &mut Context<Self>) {
+        let MergeEvent::Run {
+            inputs,
+            output,
+            options,
+        } = event;
+        let count = inputs.len();
+        match self.session.merge(inputs.clone(), output.clone(), *options) {
+            Ok(()) => {
+                self.status = format!(
+                    "Merging {count} mailboxes into {}\u{2026}",
+                    output.display()
+                )
+                .into();
+            }
+            Err(error) => self.report_session(error, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn open_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = cx.new(|_| ModalSession::new(ModalScope::Application));
+        let cache_root = self.session.cache_root().to_path_buf();
+        let sheet_view = {
+            let settings = self.settings.value().clone();
+            cx.new(|cx| PreferencesSheet::new(&settings, &cache_root, session.clone(), window, cx))
+        };
+        self.preferences_subscription = Some(
+            cx.subscribe(&sheet_view, |view, _, event: &PreferencesEvent, cx| {
+                view.preferences_event(event, cx)
+            }),
+        );
+        let content = sheet_view.clone();
+        let sheet = Sheet::new(
+            "Preferences",
+            620.0,
+            session,
+            move |_, _| content.clone().into_any_element(),
+            cx,
+        );
+        if !sheet::present(window.window_handle(), sheet, cx) {
+            self.status = "Close the open sheet first.".into();
+            cx.notify();
+        }
+    }
+
+    fn preferences_event(&mut self, event: &PreferencesEvent, cx: &mut Context<Self>) {
+        let PreferencesEvent::Save(draft) = event;
+        let draft = draft.as_ref().clone();
+        let theme = draft.theme;
+        self.settings.replace(draft);
+        silvestris::set_theme_preference(theme, cx);
+        self.session
+            .set_preview_options(preview_read_options(self.settings.preview_budget_mb()));
+        self.sync_recent(cx);
+        self.sync_view_commands(cx);
+        self.status = "Preferences saved.".into();
+        self.update_status(cx);
+    }
+
     fn clear_marks(&mut self, cx: &mut Context<Self>) {
         self.marks.borrow_mut().clear();
         self.table.update(cx, |_, cx| cx.notify());
@@ -1894,8 +2305,28 @@ impl AppView {
             return;
         };
         let session = cx.new(|_| ModalSession::new(ModalScope::Application));
-        let dialog =
-            cx.new(|cx| ExportDialog::new(window, scope, description, session.clone(), cx));
+        let naming = match self.settings.value().export_naming {
+            NamingPreference::DateSubject => ExportNaming::DateSubject,
+            NamingPreference::Sequence => ExportNaming::Sequence { start: 1, width: 0 },
+        };
+        let separator = self
+            .settings
+            .value()
+            .csv_separator
+            .chars()
+            .next()
+            .unwrap_or(',');
+        let dialog = cx.new(|cx| {
+            ExportDialog::new(
+                window,
+                scope,
+                description,
+                naming,
+                separator,
+                session.clone(),
+                cx,
+            )
+        });
         self.export_subscription =
             Some(cx.subscribe(&dialog, |view, _, event: &ExportEvent, cx| {
                 view.export_event(event, cx)
@@ -1920,6 +2351,15 @@ impl AppView {
             options,
             destination,
         } = event;
+        let naming = match options.naming {
+            ExportNaming::DateSubject => NamingPreference::DateSubject,
+            ExportNaming::Sequence { .. } => NamingPreference::Sequence,
+        };
+        let separator = options.csv_separator.to_string();
+        self.settings.update(|settings| {
+            settings.export_naming = naming;
+            settings.csv_separator = separator;
+        });
         if let Err(error) =
             self.start_export(scope.clone(), options.clone(), destination.clone(), cx)
         {
@@ -2221,16 +2661,34 @@ impl AppView {
     }
 
     fn show_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = cx;
-        Alert::new("mbox Help")
-            .message("Open an MBOX archive with File > Open.")
-            .informative(
-                "mbox reads an existing archive in place. Labels, sorting and search build \
-                 on the same index; the archive itself is never written.",
+        let sections = help_sections();
+        let session = cx.new(|_| ModalSession::new(ModalScope::Application));
+        let sheet_view = cx.new(|_| {
+            DetailsSheet::new(
+                "mbox reads an existing MBOX archive where it is. Nothing here talks to a \
+                 network or changes the archive.",
+                sections,
+                false,
+                session.clone(),
             )
-            .button(AlertButton::new("ok", "OK").role(AlertRole::Default))
-            .window_title("mbox")
-            .run_modal(window, cx);
+        });
+        self.details_subscription = Some(cx.subscribe_in(
+            &sheet_view,
+            window,
+            |view, _, event: &DetailsEvent, window, cx| view.details_event(event, window, cx),
+        ));
+        let content = sheet_view.clone();
+        let sheet = Sheet::new(
+            "mbox Help",
+            680.0,
+            session,
+            move |_, _| content.clone().into_any_element(),
+            cx,
+        );
+        if !sheet::present(window.window_handle(), sheet, cx) {
+            self.status = "Close the open sheet first.".into();
+            cx.notify();
+        }
     }
 
     fn save_geometry(&mut self, window: &Window) {
@@ -2572,6 +3030,7 @@ impl Render for AppView {
 fn message_columns(
     marks: &Rc<RefCell<BTreeSet<u64>>>,
     bookmarks: &Rc<RefCell<BTreeSet<u64>>>,
+    date_format: SharedString,
 ) -> Vec<TableColumn<Row>> {
     let marked = marks.clone();
     let booked = bookmarks.clone();
@@ -2633,8 +3092,8 @@ fn message_columns(
         })
         .width(160.)
         .external_sortable(),
-        TableColumn::text("date", "Date", |row: &Row| {
-            SharedString::from(format::date_label(row.date, "%b %e, %Y %H:%M"))
+        TableColumn::text("date", "Date", move |row: &Row| {
+            SharedString::from(format::date_label(row.date, &date_format))
         })
         .width(150.)
         .external_sortable(),
@@ -2650,6 +3109,193 @@ fn message_columns(
         .width(120.)
         .hidden(true),
     ]
+}
+
+/// The reader's preview budgets for a decoded-body setting in MiB.
+fn preview_read_options(megabytes: u32) -> ReadOptions {
+    let text = u64::from(megabytes.max(1)) * 1024 * 1024;
+    ReadOptions {
+        raw_budget: text.saturating_mul(2),
+        text_budget: text,
+        ..ReadOptions::default()
+    }
+    .sanitized()
+}
+
+fn sort_from_preference(preference: SortPreference) -> SortKey {
+    match preference {
+        SortPreference::Date => SortKey::Date,
+        SortPreference::From => SortKey::From,
+        SortPreference::Subject => SortKey::Subject,
+        SortPreference::Size => SortKey::Size,
+    }
+}
+
+fn direction_from_preference(preference: DirectionPreference) -> Direction {
+    match preference {
+        DirectionPreference::Descending => Direction::Descending,
+        DirectionPreference::Ascending => Direction::Ascending,
+    }
+}
+
+/// The sections of the Archive Information sheet.
+fn information_sections(stats: &ArchiveStats) -> Vec<DetailsSection> {
+    let senders: Vec<SharedString> = if stats.top_senders.is_empty() {
+        vec!["No sender frequencies were recorded.".into()]
+    } else {
+        stats
+            .top_senders
+            .iter()
+            .map(|(sender, count)| SharedString::from(format!("{count:>7}  {sender}")))
+            .collect()
+    };
+    vec![
+        DetailsSection::new(
+            "Archive",
+            vec![
+                format!("Path: {}", stats.path).into(),
+                format!("File size: {}", format::size_label(stats.file_size)).into(),
+                format!("Messages: {}", stats.message_count).into(),
+                format!("Skipped while indexing: {}", stats.skipped_count).into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Dates",
+            vec![
+                format!("Oldest: {}", stats.oldest.as_deref().unwrap_or("unknown")).into(),
+                format!("Newest: {}", stats.newest.as_deref().unwrap_or("unknown")).into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Index",
+            vec![
+                format!("Cache size: {}", format::size_label(stats.index_size)).into(),
+                format!("Build time: {} ms", stats.indexing_time_ms).into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Attachments",
+            vec![format!(
+                "Messages with attachments: {} ({:.1}%)",
+                stats.with_attachments, stats.attachment_percentage
+            )
+            .into()],
+        ),
+        DetailsSection::new(
+            "Message-IDs",
+            vec![
+                format!("Unique: {}", stats.unique_ids).into(),
+                format!("Duplicates after the first: {}", stats.duplicate_ids).into(),
+                format!("Missing: {}", stats.without_message_id).into(),
+            ],
+        ),
+        DetailsSection::new("Top senders", senders),
+    ]
+}
+
+/// The sections of the Help sheet.
+fn help_sections() -> Vec<DetailsSection> {
+    vec![
+        DetailsSection::new(
+            "Read-only guarantee",
+            vec![
+                "mbox opens an existing MBOX file in place and never writes to it, renames it, \
+                 moves it or deletes it."
+                    .into(),
+                "The disk index, paging and preview caches live under the application's own cache \
+                 directory. Exports go only where you send them."
+                    .into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Search syntax",
+            vec![
+                "from:user@gmail.com   to:team@company.com   cc:boss@company.com".into(),
+                "subject:invoice   body:contract signed   label:Inbox   filename:report.pdf".into(),
+                "id:<abc@domain>   has:attachment   has:no-attachment".into(),
+                "date:2024-01-15   date:2024-03   date:2024-01-01..2024-06-30".into(),
+                "after:2024-01-01   before:2025-01-01   size:>1mb   size:<5mb".into(),
+                "A leading - excludes a term; OR joins terms; quotes match an exact phrase.".into(),
+                "A space is an implicit AND. Date, size and has: filters always combine with AND.".into(),
+                "Metadata searches run while you type; body and bare-word searches wait for Enter \
+                 because they scan the archive."
+                    .into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Export",
+            vec![
+                "EML: one message per file. CSV: one row per message. Text: decoded plain text.".into(),
+                "HTML: one sanitized page per message; remote images and raw markup are optional \
+                 and explicitly warned because they can contact the sender or run script."
+                    .into(),
+                "MBOX: one mailbox. Maildir: one mailbox directory with read/replied/flagged flags.".into(),
+                "The scope is frozen when the sheet opens: selected, marked, current results or all.".into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Attachments and truncation",
+            vec![
+                "Attachments are identified by MIME part, so saving one cannot silently save a \
+                 different part."
+                    .into(),
+                "Previews and conversions are bounded. A cut preview is labelled as truncated; a \
+                 body search reports messages it could not decode within its budget."
+                    .into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Shortcuts",
+            vec![
+                "Ctrl+O Open   Ctrl+W Close   Ctrl+F Find   Ctrl+, Preferences".into(),
+                "Ctrl+B Sidebar   Ctrl+T Threaded view   Return open in list-only layout".into(),
+                "Drag an .mbox file onto the window to open it.".into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Diagnostics and privacy",
+            vec![
+                "Logs are diagnostic only: they never include message subjects or bodies by default, \
+                 and no archive path is sent anywhere."
+                    .into(),
+                "mbox has no accounts, no network features, no import and no synchronization.".into(),
+            ],
+        ),
+        DetailsSection::new(
+            "Attribution",
+            vec![
+                "The MBOX parser, search, threading and exporters are the MIT-licensed mboxShell \
+                 project. The window layer is Silvestris, also MIT-licensed."
+                    .into(),
+                "The archive is never uploaded, indexed remotely or used to train anything.".into(),
+            ],
+        ),
+    ]
+}
+
+/// The size of a file or of every file below a directory.
+fn directory_size(path: &Path) -> u64 {
+    if path.is_file() {
+        return std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    total
 }
 
 fn source_nodes(labels: &[(String, u64)]) -> Vec<SourceNode> {
@@ -2699,6 +3345,7 @@ fn progress_line(progress: &Progress) -> String {
         mbox_archive::JobKind::Searching => "Searching",
         mbox_archive::JobKind::Threading => "Threading",
         mbox_archive::JobKind::Exporting => "Exporting",
+        mbox_archive::JobKind::Merging => "Merging",
         mbox_archive::JobKind::Statistics => "Computing statistics",
     };
     match progress.total {

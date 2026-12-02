@@ -85,23 +85,29 @@ impl ExportDialog {
         window: &mut Window,
         scope: ExportScope,
         description: String,
+        naming: ExportNaming,
+        csv_separator: char,
         session: Entity<ModalSession>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let naming_index = match naming {
+            ExportNaming::DateSubject => 0,
+            ExportNaming::Sequence { .. } => 1,
+        };
         let separator = cx.new(|cx| {
             let mut field = TextField::new(window, cx);
             field.set_size(ControlSize::Small, cx);
             field.set_label("CSV separator", cx);
-            field.set_text(",", cx);
+            field.set_text(csv_separator.to_string(), cx);
             field
         });
         Self {
             scope,
             description,
             format_index: 0,
-            naming_index: 0,
+            naming_index,
             quoted_printable: false,
-            csv_separator: ",".to_string(),
+            csv_separator: csv_separator.to_string(),
             html_inline: true,
             html_remote: false,
             html_raw: false,

@@ -25,6 +25,7 @@ gpui_platform.workspace = true
 mbox-archive = { path = "../archive" }
 mbox-viewer = { path = "../viewer" }
 serde.workspace = true
+serde_json.workspace = true
 silvestris.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -42,6 +42,8 @@ pub enum JobKind {
     Threading,
     /// Writing exported files.
     Exporting,
+    /// Combining several mailboxes into one.
+    Merging,
     /// Computing archive statistics.
     Statistics,
 }

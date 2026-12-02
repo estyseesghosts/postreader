@@ -45,6 +45,9 @@ use crate::export::ExportScope;
 use crate::fingerprint::SourceFingerprint;
 use crate::identity::ArchiveId;
 use crate::index::ArchiveIndex;
+use crate::merge;
+use crate::merge::MergeOptions;
+use crate::merge::MergeReport;
 use crate::preview::read_preview;
 use crate::preview::read_raw_page;
 use crate::preview::Preview;
@@ -222,6 +225,21 @@ pub enum ServiceEvent {
         /// Where the file was written.
         path: PathBuf,
     },
+    /// A merge finished, possibly cancelled.
+    Merged {
+        /// What was written.
+        report: MergeReport,
+    },
+    /// Progress of a merge. A merge is independent of the open archive.
+    MergeProgress {
+        /// Work done so far.
+        progress: Progress,
+    },
+    /// A merge failed before it committed an output.
+    MergeFailed {
+        /// Why.
+        error: ArchiveError,
+    },
     /// A request failed. The tag says which.
     RequestFailed {
         /// Request that failed.
@@ -249,6 +267,7 @@ impl ServiceEvent {
             | Self::BodySaved { tag, .. }
             | Self::Statistics { tag, .. }
             | Self::RequestFailed { tag, .. } => Some(tag.generation),
+            Self::Merged { .. } | Self::MergeProgress { .. } | Self::MergeFailed { .. } => None,
         }
     }
 }
@@ -481,6 +500,9 @@ impl SessionState {
             | ServiceEvent::BodySaved { tag, .. }
             | ServiceEvent::Statistics { tag, .. }
             | ServiceEvent::RequestFailed { tag, .. } => self.accepts_tag(*tag),
+            ServiceEvent::Merged { .. }
+            | ServiceEvent::MergeProgress { .. }
+            | ServiceEvent::MergeFailed { .. } => true,
         }
     }
 
@@ -575,8 +597,15 @@ impl ServiceHandle {
     }
 
     /// Ask for a decoded preview.
-    pub fn preview(&self, tag: RequestTag, sequence: u64) -> Submit {
-        self.submit(&self.reader, Command::Preview { tag, sequence })
+    pub fn preview(&self, tag: RequestTag, sequence: u64, options: ReadOptions) -> Submit {
+        self.submit(
+            &self.reader,
+            Command::Preview {
+                tag,
+                sequence,
+                options,
+            },
+        )
     }
 
     /// Ask for one raw source page.
@@ -662,6 +691,25 @@ impl ServiceHandle {
                 tag,
                 sequence,
                 destination,
+            },
+        )
+    }
+
+    /// Merge mailboxes into one. This does not need an open archive.
+    pub fn merge(
+        &self,
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+        cache_root: &Path,
+        options: MergeOptions,
+    ) -> Submit {
+        self.submit(
+            &self.background,
+            Command::Merge {
+                inputs,
+                output,
+                cache_root: cache_root.to_path_buf(),
+                options,
             },
         )
     }
@@ -867,6 +915,7 @@ enum Command {
     Preview {
         tag: RequestTag,
         sequence: u64,
+        options: ReadOptions,
     },
     RawPage {
         tag: RequestTag,
@@ -899,6 +948,12 @@ enum Command {
         tag: RequestTag,
         sequence: u64,
         destination: PathBuf,
+    },
+    Merge {
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+        cache_root: PathBuf,
+        options: MergeOptions,
     },
 }
 
@@ -1106,15 +1161,25 @@ fn reader_lane(
                     return;
                 }
             }
-            Command::Preview { tag, sequence } => {
+            Command::Preview {
+                tag,
+                sequence,
+                options,
+            } => {
                 // Latest wins: run only the newest preview already waiting,
                 // and skip this one if a newer arrived while it decoded.
-                let (mut newest_tag, mut newest_sequence) = (tag, sequence);
+                let (mut newest_tag, mut newest_sequence, mut newest_options) =
+                    (tag, sequence, options);
                 while let Ok(next) = receiver.try_recv() {
                     match next {
-                        Command::Preview { tag, sequence } => {
+                        Command::Preview {
+                            tag,
+                            sequence,
+                            options,
+                        } => {
                             newest_tag = tag;
                             newest_sequence = sequence;
+                            newest_options = options;
                         }
                         other => pending.push_back(other),
                     }
@@ -1122,12 +1187,20 @@ fn reader_lane(
                 let Some(reader) = reader_for(&open, newest_tag, &events, &unavailable) else {
                     continue;
                 };
-                let result = read_preview(reader, newest_sequence, ReadOptions::default());
+                let result = read_preview(reader, newest_sequence, newest_options);
                 let mut superseded = false;
                 while let Ok(next) = receiver.try_recv() {
                     match next {
-                        Command::Preview { tag, sequence } => {
-                            pending.push_front(Command::Preview { tag, sequence });
+                        Command::Preview {
+                            tag,
+                            sequence,
+                            options,
+                        } => {
+                            pending.push_front(Command::Preview {
+                                tag,
+                                sequence,
+                                options,
+                            });
                             superseded = true;
                             break;
                         }
@@ -1318,8 +1391,46 @@ fn background_lane(
                     return;
                 }
             }
+            Command::Merge {
+                inputs,
+                output,
+                cache_root,
+                options,
+            } => {
+                let token = control.begin();
+                let mut progress = MergeProgressSink {
+                    events: events.clone(),
+                };
+                let event = match merge::merge(
+                    &inputs,
+                    &output,
+                    &cache_root,
+                    &options,
+                    &mut progress,
+                    &token,
+                ) {
+                    Ok(report) => ServiceEvent::Merged { report },
+                    Err(error) => ServiceEvent::MergeFailed { error },
+                };
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
             _ => {}
         }
+    }
+}
+
+/// Progress from a merge, which has no archive generation of its own.
+struct MergeProgressSink {
+    events: SyncSender<ServiceEvent>,
+}
+
+impl ProgressSink for MergeProgressSink {
+    fn report(&mut self, progress: Progress) {
+        let _ = self
+            .events
+            .try_send(ServiceEvent::MergeProgress { progress });
     }
 }
 

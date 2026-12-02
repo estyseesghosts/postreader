@@ -17,6 +17,7 @@ use silvestris::core::prefs::Loaded;
 use silvestris::core::prefs::Store;
 use silvestris::core::prefs::Versioned;
 use silvestris::core::split::SplitState;
+use silvestris::ThemePreference;
 
 /// How the message list and the reader share the workspace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +75,104 @@ pub struct AppSettings {
     /// Local bookmarks, keyed by the canonical source path.
     #[serde(default)]
     pub bookmarks: BTreeMap<String, Vec<u64>>,
+    /// The Silvestris theme the window starts in.
+    #[serde(default)]
+    pub theme: ThemePreference,
+    /// Sort applied when a new archive opens.
+    #[serde(default)]
+    pub default_sort: SortPreference,
+    /// Sort direction applied when a new archive opens.
+    #[serde(default)]
+    pub default_direction: DirectionPreference,
+    /// `strftime` pattern for dates in the list and reader.
+    #[serde(default = "default_date_format")]
+    pub date_format: String,
+    /// Decoded body budget in MiB. Clamped to [`PREVIEW_BUDGET_RANGE`].
+    #[serde(default = "default_preview_budget")]
+    pub preview_budget_mb: u32,
+    /// An alternate cache directory, or the platform default when absent.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    /// Naming an export sheet starts with.
+    #[serde(default)]
+    pub export_naming: NamingPreference,
+    /// CSV separator an export sheet starts with.
+    #[serde(default = "default_separator")]
+    pub csv_separator: String,
+}
+
+/// Sort applied when an archive opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SortPreference {
+    /// Newest first by message date.
+    #[default]
+    Date,
+    /// By sender.
+    From,
+    /// By subject.
+    Subject,
+    /// By size.
+    Size,
+}
+
+impl SortPreference {
+    /// Stable identifier for menus and storage.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Date => "date",
+            Self::From => "from",
+            Self::Subject => "subject",
+            Self::Size => "size",
+        }
+    }
+
+    /// The preference a stored identifier names.
+    #[must_use]
+    pub fn from_identifier(value: &str) -> Option<Self> {
+        match value {
+            "date" => Some(Self::Date),
+            "from" => Some(Self::From),
+            "subject" => Some(Self::Subject),
+            "size" => Some(Self::Size),
+            _ => None,
+        }
+    }
+}
+
+/// Direction applied when an archive opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirectionPreference {
+    /// Newest or largest first.
+    #[default]
+    Descending,
+    /// Oldest or smallest first.
+    Ascending,
+}
+
+/// Naming an export sheet starts with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NamingPreference {
+    /// Date and subject.
+    #[default]
+    DateSubject,
+    /// Zero-padded sequence number.
+    Sequence,
+}
+
+/// The decoded-body budget range, in MiB.
+pub const PREVIEW_BUDGET_RANGE: std::ops::RangeInclusive<u32> = 1..=32;
+
+fn default_date_format() -> String {
+    "%b %e, %Y %H:%M".to_string()
+}
+
+fn default_preview_budget() -> u32 {
+    4
+}
+
+fn default_separator() -> String {
+    ",".to_string()
 }
 
 impl Default for AppSettings {
@@ -90,6 +189,14 @@ impl Default for AppSettings {
             recent: Vec::new(),
             threaded: false,
             bookmarks: BTreeMap::new(),
+            theme: ThemePreference::default(),
+            default_sort: SortPreference::default(),
+            default_direction: DirectionPreference::default(),
+            date_format: default_date_format(),
+            preview_budget_mb: default_preview_budget(),
+            cache_dir: None,
+            export_naming: NamingPreference::default(),
+            csv_separator: default_separator(),
         }
     }
 }
@@ -140,6 +247,30 @@ impl Settings {
     #[must_use]
     pub fn malformed(&self) -> Option<&str> {
         self.malformed.as_deref()
+    }
+
+    /// The decoded-body budget, clamped to a workable value.
+    #[must_use]
+    pub fn preview_budget_mb(&self) -> u32 {
+        self.value
+            .preview_budget_mb
+            .clamp(*PREVIEW_BUDGET_RANGE.start(), *PREVIEW_BUDGET_RANGE.end())
+    }
+
+    /// The cache directory the user chose, if any.
+    #[must_use]
+    pub fn cache_dir(&self) -> Option<PathBuf> {
+        self.value
+            .cache_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+    }
+
+    /// Replace the whole document, as the preferences sheet does after
+    /// validating its draft.
+    pub fn replace(&mut self, value: AppSettings) {
+        self.update(|settings| *settings = value);
     }
 
     /// Change a setting and write the document.

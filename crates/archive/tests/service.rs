@@ -174,7 +174,14 @@ fn opening_paging_previewing_and_closing_work_end_to_end() {
 
     state.set_selection(Some(2));
     let preview_tag = service.handle().tag(generation);
-    assert_eq!(service.handle().preview(preview_tag, 2), Submit::Accepted);
+    assert_eq!(
+        service.handle().preview(
+            preview_tag,
+            2,
+            mbox_archive::preview::ReadOptions::default()
+        ),
+        Submit::Accepted
+    );
     let preview = wait(
         &service,
         |event| matches!(event, ServiceEvent::Preview { tag, .. } if *tag == preview_tag),
@@ -248,7 +255,14 @@ fn attachments_are_written_through_the_service() {
 
     state.set_selection(Some(0));
     let preview_tag = service.handle().tag(generation);
-    assert_eq!(service.handle().preview(preview_tag, 0), Submit::Accepted);
+    assert_eq!(
+        service.handle().preview(
+            preview_tag,
+            0,
+            mbox_archive::preview::ReadOptions::default()
+        ),
+        Submit::Accepted
+    );
     let preview = match wait(
         &service,
         |event| matches!(event, ServiceEvent::Preview { tag, .. } if *tag == preview_tag),

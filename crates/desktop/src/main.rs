@@ -4,6 +4,8 @@
 //! controls, the worker lanes own every disk read, and the paged table asks
 //! for the rows it is about to draw.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 use mbox_desktop::app;
@@ -16,16 +18,18 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let initial = std::env::args_os().nth(1).map(PathBuf::from);
-    let (config_path, cache_root) = app::user_paths();
+    let (config_path, default_cache) = app::user_paths();
     let settings = settings::Settings::load(config_path);
     if let Some(error) = settings.malformed() {
         tracing::warn!("settings were not readable and will not be overwritten: {error}");
     }
+    let cache_root = settings.cache_dir().unwrap_or(default_cache);
+    let theme = settings.value().theme;
     let session = ArchiveSession::start(cache_root)
         .map_err(|error| anyhow::anyhow!("the archive workers did not start: {error}"))?;
 
     gpui_platform::application().run(move |cx| {
-        if let Err(error) = silvestris::init(silvestris::ThemePreference::default(), cx) {
+        if let Err(error) = silvestris::init(theme, cx) {
             tracing::error!("the interface could not start: {error:#}");
             cx.quit();
             return;

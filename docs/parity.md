@@ -12,7 +12,7 @@ semantics come from the upstream backend, not from an approximation.
 | Upstream | Source | Desktop route | Status |
 |---|---|---|---|
 | `open FILE` | `main.rs` `Open` | File → Open, Ctrl+O, drag-open, command-line path | done |
-| `index FILE [--force]` | `main.rs` `Index` | implicit on open; Tools → Rebuild Index | pending |
+| `index FILE [--force]` | `main.rs` `Index` | implicit on open; Tools → Rebuild Index (confirmed, cache preserved until success) | done |
 | index cache validation | `index/builder.rs` | own cache index with source fingerprint; legacy sidecars ignored | done |
 | cancel indexing | `build_index_cancelable` | Cancel in the opening progress area | done |
 | empty file vs invalid MBOX | `index/builder.rs` | distinct alert text | pending |
@@ -25,8 +25,8 @@ semantics come from the upstream backend, not from an approximation.
 | layouts horizontal/vertical/list-only | `app.rs` layouts | View menu and persisted preference | done |
 | label sidebar | `app.rs` labels | source list with index counts | done |
 | sort by date/from/subject/size | `app.rs` sort fields | column headers and View → Sort | done |
-| threads | `tui/threading.rs` | Threaded View toggle, depth and count in the subject cell | partial |
-| marked messages | `app.rs` marked set | Mark/Unmark, View Marks, Clear Marks, Export Marked | partial |
+| threads | `tui/threading.rs` | Threaded View toggle, depth and count in the subject cell | done |
+| marked messages | `app.rs` marked set | Mark/Unmark, View Marks, Clear Marks, Export Marked; local bookmarks persist by source path | done |
 | full headers | `tui/widgets/mail_view.rs` | reader Full Headers mode | done |
 | raw source | `mail_view.rs` | reader Raw Source mode, paged | done |
 | in-body search | `mail_view.rs` | reader Find Next/Previous with match count | done |
@@ -54,16 +54,18 @@ semantics come from the upstream backend, not from an approximation.
 | MBOX selection | `export/mbox.rs` | File > Export… → MBOX | done |
 | Maildir | `export/maildir.rs` | File > Export… → Maildir | done |
 | attachments, date/sequence naming | `export/attachment.rs` | Save Attachment(s), File > Extract Attachments… | partial |
-| merge inputs, dedup, source header | `export/mbox.rs` | Tools > Merge Mailboxes | pending |
+| merge inputs, dedup, source header | `export/mbox.rs` | File → Merge Mailboxes…, ordered inputs, dedup and source-header toggles | done |
 | marked/filtered/all scopes | `main.rs` `--query` | export menu freezes selected, marked, results or all | done |
 
 ## Tools and configuration
 
 | Upstream | Source | Desktop route | Status |
 |---|---|---|---|
-| `stats [--json]` | `main.rs` `Stats` | Tools → Archive Information, export JSON/CSV | pending |
-| `config path/show/defaults` | `main.rs` `Config` | Preferences and Help → Diagnostics | pending |
-| layout/theme/sort/date/cache options | `config.rs` | GUI preferences (separate file from CLI) | pending |
+| `stats [--json]` | `main.rs` `Stats` | Tools → Archive Information, export JSON/CSV | done |
+| `config path/show/defaults` | `main.rs` `Config` | Preferences is a separate GUI document; Help explains diagnostics | partial |
+| layout/theme/sort/date/cache options | `config.rs` | Preferences: theme family/appearance, layout, default sort/direction, date format, preview budget, cache folder, export naming/separator, recent list | done |
+| cache inspection and removal | `main.rs`, `config.rs` | Archive Information and Clear Cache show bytes under the app cache only | done |
+| help, search syntax, privacy | `MANUAL.md` | Help sheet: syntax, formats, read-only guarantee, truncation, shortcuts, attribution | done |
 | completions, manpage | `main.rs` | excluded: terminal tooling, not an archive feature | excluded |
 | JSON stdout for search/stats | `main.rs` | excluded: replaced by the GUI and statistics export | excluded |
 

@@ -128,6 +128,7 @@ pub struct ReaderView {
     raw_bytes: Vec<u8>,
     raw_complete: bool,
     raw_requested: bool,
+    date_format: SharedString,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -136,7 +137,7 @@ impl EventEmitter<ReaderEvent> for ReaderView {}
 
 impl ReaderView {
     /// Build the three documents and the find bar.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, date_format: SharedString, cx: &mut Context<Self>) -> Self {
         let body = cx.new(|cx| SelectableText::new("reader-body", "Message", "", cx));
         let headers = cx.new(|cx| SelectableText::new("reader-headers", "Headers", "", cx));
         let raw = cx.new(|cx| SelectableText::new("reader-raw", "Raw Source", "", cx));
@@ -166,6 +167,7 @@ impl ReaderView {
             raw_bytes: Vec::new(),
             raw_complete: false,
             raw_requested: false,
+            date_format,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -944,7 +946,7 @@ impl Render for ReaderView {
                             div()
                                 .flex_1()
                                 .text_color(silvestris::convert::hsla(theme.colors.text))
-                                .child(format::date_label(date, "%b %e, %Y %H:%M")),
+                                .child(format::date_label(date, &self.date_format)),
                         ),
                 );
             }

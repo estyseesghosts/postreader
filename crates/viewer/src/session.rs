@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use mbox_archive::preview::Preview;
 use mbox_archive::preview::RawPage;
+use mbox_archive::preview::ReadOptions;
 use mbox_archive::ArchiveService;
 use mbox_archive::ArchiveStats;
 use mbox_archive::Direction;
@@ -21,6 +22,8 @@ use mbox_archive::ExportScope;
 use mbox_archive::Generation;
 use mbox_archive::IndexOptions;
 use mbox_archive::Lifecycle;
+use mbox_archive::MergeOptions;
+use mbox_archive::MergeReport;
 use mbox_archive::OpenedArchive;
 use mbox_archive::Progress;
 use mbox_archive::Row;
@@ -124,6 +127,12 @@ pub enum SessionUpdate {
         /// Where the file went.
         path: PathBuf,
     },
+    /// A merge finished, possibly cancelled.
+    Merged(MergeReport),
+    /// Progress from a merge.
+    MergeProgress(Progress),
+    /// A merge failed.
+    MergeFailed(String),
 }
 
 impl SessionUpdate {
@@ -156,6 +165,9 @@ impl SessionUpdate {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "Statistics ready".into()),
+            Self::Merged(report) => report.summary(),
+            Self::MergeProgress(progress) => progress_line(progress),
+            Self::MergeFailed(message) => message.clone(),
         }
     }
 }
@@ -167,6 +179,7 @@ fn progress_line(progress: &Progress) -> String {
         mbox_archive::JobKind::Searching => "Searching",
         mbox_archive::JobKind::Threading => "Threading",
         mbox_archive::JobKind::Exporting => "Exporting",
+        mbox_archive::JobKind::Merging => "Merging",
         mbox_archive::JobKind::Statistics => "Statistics",
     };
     match progress.total {
@@ -185,6 +198,7 @@ pub struct ArchiveSession {
     cache_root: PathBuf,
     view: Option<ViewInfo>,
     progress: Option<Progress>,
+    preview_options: ReadOptions,
 }
 
 impl ArchiveSession {
@@ -199,6 +213,7 @@ impl ArchiveSession {
             cache_root,
             view: None,
             progress: None,
+            preview_options: ReadOptions::default(),
         })
     }
 
@@ -255,15 +270,63 @@ impl ArchiveSession {
 
     /// Open `source`, cancelling the previous generation's work.
     pub fn open(&mut self, source: &Path) -> Result<Generation, SessionError> {
+        self.open_with(source, IndexOptions::default())
+    }
+
+    /// Rebuild the cache for the open archive, ignoring a still-valid index.
+    pub fn rebuild(&mut self) -> Result<Generation, SessionError> {
+        let source = self
+            .archive()
+            .map(|archive| archive.source.clone())
+            .ok_or(SessionError::NoArchive)?;
+        self.open_with(
+            &source,
+            IndexOptions {
+                force_rebuild: true,
+            },
+        )
+    }
+
+    /// The application cache directory this session builds indexes under.
+    #[must_use]
+    pub fn cache_root(&self) -> &Path {
+        &self.cache_root
+    }
+
+    /// Compute archive statistics on the background lane.
+    pub fn request_statistics(&mut self) -> Result<(), SessionError> {
+        let generation = self.generation().ok_or(SessionError::NoArchive)?;
+        let tag = self.service.handle().tag(generation);
+        Self::accepted(self.service.handle().statistics(tag))
+    }
+
+    /// Merge mailboxes into one on the background lane. This needs no open
+    /// archive: merging is a tool, not a projection of the current result.
+    pub fn merge(
+        &self,
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+        options: MergeOptions,
+    ) -> Result<(), SessionError> {
+        Self::accepted(
+            self.service
+                .handle()
+                .merge(inputs, output, &self.cache_root, options),
+        )
+    }
+
+    fn open_with(
+        &mut self,
+        source: &Path,
+        options: IndexOptions,
+    ) -> Result<Generation, SessionError> {
         let generation = self.state.begin_open();
         self.view = None;
         self.progress = None;
-        let submit = self.service.handle().open(
-            generation,
-            source,
-            &self.cache_root,
-            IndexOptions::default(),
-        );
+        let submit = self
+            .service
+            .handle()
+            .open(generation, source, &self.cache_root, options);
         Self::accepted(submit).map(|()| generation)
     }
 
@@ -327,7 +390,16 @@ impl ArchiveSession {
     pub fn request_preview(&mut self, sequence: u64) -> Result<(), SessionError> {
         let generation = self.generation().ok_or(SessionError::NoArchive)?;
         let tag = self.service.handle().tag(generation);
-        Self::accepted(self.service.handle().preview(tag, sequence))
+        Self::accepted(
+            self.service
+                .handle()
+                .preview(tag, sequence, self.preview_options),
+        )
+    }
+
+    /// Change the preview budgets. The next selection uses the new bounds.
+    pub fn set_preview_options(&mut self, options: ReadOptions) {
+        self.preview_options = options;
     }
 
     /// Ask for one page of a message's raw source.
@@ -480,6 +552,15 @@ impl ArchiveSession {
                 }
                 ServiceEvent::RequestFailed { error, .. } if accepted => {
                     updates.push(SessionUpdate::Failed(error.to_string()));
+                }
+                ServiceEvent::Merged { report } => {
+                    updates.push(SessionUpdate::Merged(report));
+                }
+                ServiceEvent::MergeProgress { progress } => {
+                    updates.push(SessionUpdate::MergeProgress(progress));
+                }
+                ServiceEvent::MergeFailed { error } => {
+                    updates.push(SessionUpdate::MergeFailed(error.to_string()));
                 }
                 _ => {}
             }

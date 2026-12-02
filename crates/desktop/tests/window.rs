@@ -486,3 +486,99 @@ fn a_missing_path_leaves_the_window_empty() {
     assert_eq!(selected, 0);
     assert!(cx.debug_bounds("table-row-0").is_none());
 }
+
+#[test]
+fn archive_information_opens_with_saved_statistics_actions() {
+    let fixture = Fixture::new(2);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 2), "the archive opened");
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.show_information(window, cx));
+    });
+    let deadline = Instant::now() + DEADLINE;
+    while Instant::now() < deadline {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.drain_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        if cx.read(|cx| view.read(cx).has_information()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        cx.read(|cx| view.read(cx).has_information()),
+        "statistics arrived; status={:?} error={:?}",
+        cx.read(|cx| view.read(cx).status().to_string()),
+        cx.read(|cx| view.read(cx).last_error().map(str::to_owned)),
+    );
+    assert!(
+        wait_for_row(&view, cx, "details-close"),
+        "the information sheet opened"
+    );
+    assert!(cx.debug_bounds("details-json").is_some());
+    assert!(cx.debug_bounds("details-csv").is_some());
+}
+
+#[test]
+fn merge_and_preferences_sheets_render() {
+    let fixture = Fixture::new(1);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 1), "the archive opened");
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.merge_mailboxes(window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("merge-run").is_some(), "the merge sheet");
+    assert!(cx.debug_bounds("merge-dedup").is_some());
+
+    // A second sheet waits for the first; the preferences view itself can be
+    // checked by opening it in a fresh window.
+    let fixture = Fixture::new(0);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, None, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_preferences(window, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("pref-save").is_some(),
+        "the preferences sheet"
+    );
+    assert!(cx.debug_bounds("pref-cache").is_some());
+}
