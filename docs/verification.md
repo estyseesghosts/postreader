@@ -38,14 +38,20 @@ Test binaries and what they cover:
 - `mbox-archive` unit tests: body presentation, preview, schema, service state,
   query evaluation, merge, export helpers (39 tests).
 - `mbox-archive/tests/export.rs` (18), `merge.rs` (6), `preview.rs` (7),
-  `search.rs` (7), `search_parity.rs` (7), `service.rs` (11),
+  `search.rs` (7), `search_parity.rs` (7), `service.rs` (17),
   `immutable.rs` (1).
 - `mbox-viewer` unit tests (8) and `session.rs` (3).
-- `mbox-desktop/tests/window.rs` (12): open, selection and preview, search via
-  the real field, Search after focus loss, marks/bookmarks/threading, export,
-  empty/error state, information, merge and preferences sheets, action menu,
-  immediate theme switching during a preview and a search, and source
-  immutability across theme changes.
+- `mbox-desktop/tests/window.rs` (13): open, selection and preview, search via
+  the real field, Search after focus loss, clearing a pending search,
+  marks/bookmarks/threading, export, empty/error state, information, merge and
+  preferences sheets, action menu, immediate theme switching during a preview
+  and a search, and source immutability across theme changes.
+
+The service tests now cover A-to-B-to-C replacement, a full queue that reports
+`Busy` without superseding the accepted view, clearing while a body scan runs,
+archive A-to-B-to-A with a stale B view rejected, an oversized body reported as
+incomplete rather than a silent negative, and reuse of an identical completed
+view.
 
 `immutable.rs` computes the source SHA-256 before and after opening, six
 search routes (metadata, readable body, bare word, attachment filter), preview
@@ -60,28 +66,31 @@ fresh temporary directory, measures the headless paths, and deletes the
 archive and cache. Peak working set is sampled from outside the process, so no
 `unsafe` Win32 call is added.
 
-Command (100,000 messages):
+Command (100,000 messages, capped to an 8 GiB process-memory job object):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\measure-large-archive.ps1 -Messages 100000
+powershell -ExecutionPolicy Bypass -File scripts\measure-large-archive.ps1 `
+  -Messages 100000 -MemoryLimitMiB 8192
 ```
 
 Host: Windows 11 Pro, AMD Ryzen AI MAX+ 395 (16 cores, 32 threads), 59.6 GiB
-RAM, release build. This is not an 8 GiB machine; the measured working set is
-far below that bound, but the exact peak would need re-measuring on constrained
-hardware.
+RAM, release build. The host is larger than 8 GiB, so the script applies a
+`JOB_OBJECT_LIMIT_PROCESS_MEMORY` cap of 8 GiB to the benchmark process. The
+cap limits the process's committed memory; system page cache still benefits
+from the host's RAM, so this is a constrained-process equivalent, not a full
+8 GiB machine.
 
 | Phase | Time | Result |
 |---|---|---|
-| Generate 100,000 messages | 402 ms | 109,177,499 bytes (104 MiB) |
-| Cold open and index build | 3,499 ms | 100,000 messages |
-| Metadata search (`subject:invoice`) | 276 ms | 2,000 rows, 100-row first page |
-| Cold body search (`body:"contract signed"`) | 1,578 ms | 1,031 rows, not truncated |
+| Generate 100,000 messages | 427 ms | 109,177,499 bytes (104 MiB) |
+| Cold open and index build | 3,643 ms | 100,000 messages |
+| Metadata search (`subject:invoice`) | 266 ms | 2,000 rows, 100-row first page |
+| Cold body search (`body:"contract signed"`) | 1,547 ms | 1,031 rows, not truncated |
 | First preview | <1 ms | 950 characters |
 | Middle preview | <1 ms | 815 characters |
-| Rapid A-to-B replacement (worker service) | 1,559 ms | B published with 720 rows |
-| Forced cache rebuild | 3,969 ms | 100,000 messages |
-| Peak working set | — | 82.5 MiB |
+| Rapid A-to-B replacement (worker service) | 1,638 ms | B published with 720 rows |
+| Forced cache rebuild | 3,726 ms | 100,000 messages |
+| Peak working set | — | 82.5 MiB under the 8,192 MiB cap |
 
 The replacement test submits `body:"incident alpha"` and then immediately
 `body:"incident beta"` through the real `ArchiveService` and waits for B. The
