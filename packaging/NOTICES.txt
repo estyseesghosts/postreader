@@ -1,0 +1,40 @@
+mbox-desktop notices
+====================
+
+mbox-desktop is a native reader for existing MBOX archives. Its own source is
+MIT-licensed; the copyright holder is the mbox-desktop author.
+
+Third-party components
+----------------------
+
+1. mboxShell — parser, MIME decoding, search grammar, threading and exporters.
+   MIT License. Copyright (c) 2026 David Carrero Fernández-Baillo.
+   Full text: licenses/mboxshell-MIT.txt.
+   Upstream: https://github.com/dcarrero/mboxshell
+
+2. GPUI and gpui_platform — application runtime, pinned through Silvestris.
+   Apache License 2.0.
+   Full text: licenses/gpui-Apache-2.0.txt.
+   Upstream: https://github.com/zed-industries/zed
+
+3. Silvestris — window, controls, views and file panels.
+   This build uses a local development checkout of Silvestris. At the time of
+   this build that repository had no published licence file, so this portable
+   build is supplied for the user's own use and is not offered for
+   redistribution. Do not redistribute this build until Silvestris licensing
+   is resolved. Upstream: https://github.com/estyseesghosts/silvestris
+
+4. Bundled fonts, distributed by Silvestris:
+   * Geist Sans and Geist Mono — SIL Open Font License 1.1.
+   * Go — see licenses/fonts/Go-LICENSE.txt.
+   * Inter — see licenses/fonts/Inter-LICENSE.txt.
+   * Lato — SIL Open Font License 1.1.
+   * Source Code Pro — SIL Open Font License 1.1.
+   Full texts are in licenses/fonts/.
+
+Privacy
+-------
+
+The application makes no network requests. Diagnostic logging is off by
+default in this portable build; when enabled through RUST_LOG, it reports
+operation and error context and does not log message subjects or bodies.

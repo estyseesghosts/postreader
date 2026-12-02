@@ -38,6 +38,22 @@ Rust 1.98.1 is pinned in `rust-toolchain.toml`. Windows uses the GNU host.
 GPUI is pinned to Zed `6b720973027999bae402df23d469026f4cced988`, the revision
 Silvestris builds against.
 
+## Portable Windows build
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+```
+
+The script builds `mbox-desktop.exe` for the Windows GUI subsystem (no console
+window), verifies the PE subsystem, stages the executable with `NOTICES.txt`
+and the bundled-font and upstream licences, and writes
+`dist\mbox-desktop-<version>-windows-x64.zip`.
+
+The build is portable: no installer and no registry entries. It needs 64-bit
+Windows 10 or 11 with DirectX 11 and DirectComposition, which GPUI requires.
+Settings live under `%APPDATA%\mbox-desktop`, the index under
+`%LOCALAPPDATA%\mbox-desktop\index`, and the source archive is never modified.
+
 ## Usage
 
 ```sh

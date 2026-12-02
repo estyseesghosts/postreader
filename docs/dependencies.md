@@ -4,9 +4,9 @@
 
 | Tree | Revision | Use | Licence |
 |---|---|---|---|
-| Silvestris | `dfeb3cde2844a7639de5c0605345c364da9658ca` plus the paged-table change in the local checkout | window, controls, views, files | MIT |
+| Silvestris | `47160066f7c4856cebe420598b22784cfa0b3af8` (paged table added in `d331cc4`) | window, controls, views, files | no published licence file in the local checkout; do not redistribute this build until that is resolved |
 | GPUI / gpui_platform | `6b720973027999bae402df23d469026f4cced988` | application runtime, pinned by Silvestris | Apache-2.0 |
-| mboxShell | `3abe7dcd5ce72614c88b16da64eb3a7f63c3c7cd` plus the local headless patch | parser, MIME, query grammar, exporters | MIT |
+| mboxShell | `258c6b859ea40a690ee7485e53b77f84a6a6dc73` plus the local headless patch | parser, MIME, query grammar, exporters | MIT |
 
 The local mboxShell fork is a path dependency during development. Its patch is
 recorded in `docs/fork-mboxshell.md`; the CLI and TUI keep their default
