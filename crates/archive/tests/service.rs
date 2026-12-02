@@ -25,10 +25,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::messages("inbox.mbox", 6)
+    }
+
+    fn messages(name: &str, count: usize) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
-        let source = dir.path().join("inbox.mbox");
+        let source = dir.path().join(name);
         let mut data = String::new();
-        for index in 0..6 {
+        for index in 0..count {
             data.push_str(&format!(
                 "From sender{index}@example.com Mon, 01 Jan 2024 09:00:00 +0000\n\
                  From: Sender {index} <sender{index}@example.com>\n\
@@ -39,6 +43,69 @@ impl Fixture {
                  Body number {index}.\n\n"
             ));
         }
+        std::fs::write(&source, data).expect("fixture");
+        let cache = dir.path().join("cache");
+        Self {
+            _dir: dir,
+            source,
+            cache,
+        }
+    }
+
+    /// Large enough that one body-scan batch takes long enough to queue
+    /// requests behind it and to report progress before it finishes.
+    fn slow_scan() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("slow.mbox");
+        let filler = "x".repeat(64 * 1024);
+        let mut data = String::with_capacity(300 * (filler.len() + 256));
+        for index in 0..300 {
+            data.push_str(&format!(
+                "From sender{index}@example.com Mon, 01 Jan 2024 09:00:00 +0000\n\
+                 From: Sender {index} <sender{index}@example.com>\n\
+                 Subject: Message {index}\n\
+                 Date: Mon, 01 Jan 2024 09:00:00 +0000\n\
+                 Message-ID: <slow{index}@example.com>\n\
+                 Content-Type: text/plain\n\n"
+            ));
+            if index == 150 {
+                data.push_str("needle in the slow scan\n");
+            }
+            data.push_str(&filler);
+            data.push_str("\n\n");
+        }
+        std::fs::write(&source, data).expect("fixture");
+        let cache = dir.path().join("cache");
+        Self {
+            _dir: dir,
+            source,
+            cache,
+        }
+    }
+
+    /// One normal message and one message above the body-scan budget.
+    fn with_oversized(oversized_bytes: usize) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("oversized.mbox");
+        let mut data = String::from(
+            "From small@example.com Mon, 01 Jan 2024 09:00:00 +0000\n\
+             From: Small <small@example.com>\n\
+             Subject: Small\n\
+             Date: Mon, 01 Jan 2024 09:00:00 +0000\n\
+             Message-ID: <small@example.com>\n\
+             Content-Type: text/plain\n\n\
+             needle in the small message\n\n",
+        );
+        data.push_str(
+            "From big@example.com Mon, 01 Jan 2024 09:01:00 +0000\n\
+             From: Big <big@example.com>\n\
+             Subject: Oversized\n\
+             Date: Mon, 01 Jan 2024 09:01:00 +0000\n\
+             Message-ID: <big@example.com>\n\
+             Content-Type: text/plain\n\n",
+        );
+        data.push_str(&"x".repeat(oversized_bytes));
+        data.push_str("\nneedle in the oversized message\n\n");
         std::fs::write(&source, data).expect("fixture");
         let cache = dir.path().join("cache");
         Self {
@@ -647,5 +714,368 @@ fn page_requests_for_an_old_view_are_refused_after_the_view_changes() {
     assert!(state.accepts(&event));
     state.set_view(Some(view.id + 1));
     assert!(!state.accepts(&event));
+    service.shutdown();
+}
+
+fn query_spec(query: &str) -> ViewSpec {
+    ViewSpec {
+        query: query.to_string(),
+        ..ViewSpec::default()
+    }
+}
+
+fn wait_for_view(service: &ArchiveService, tag: RequestTag) -> ServiceEvent {
+    wait(service, |event| match event {
+        ServiceEvent::ViewBuilt { tag: current, .. }
+        | ServiceEvent::ViewFailed { tag: current, .. } => *current == tag,
+        _ => false,
+    })
+}
+
+#[test]
+fn three_rapid_queries_publish_only_the_last() {
+    let fixture = Fixture::new();
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+    let generation = open_ready(&fixture, &service, &mut state);
+
+    let queries = [
+        "body:\"Body number 1\"",
+        "body:\"Body number 2\"",
+        "body:\"Body number 3\"",
+    ];
+    let mut last = None;
+    for query in queries {
+        let tag = service.handle().tag(generation);
+        assert_eq!(
+            service.handle().build_view(tag, query_spec(query)),
+            Submit::Accepted
+        );
+        state.begin_view(tag);
+        last = Some(tag);
+    }
+    let last = last.expect("three accepted tags");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut published = None;
+    while Instant::now() < deadline {
+        let Some(event) = service.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        if let ServiceEvent::ViewBuilt { tag, .. } = &event {
+            if *tag == last {
+                assert!(state.accepts(&event), "the newest query must be applied");
+                published = Some(event);
+                break;
+            }
+            assert!(
+                !state.accepts(&event),
+                "a superseded build must not be applied"
+            );
+        }
+    }
+    let Some(ServiceEvent::ViewBuilt { view, .. }) = published else {
+        panic!("the newest search was not published");
+    };
+    assert_eq!(view.spec.query, queries[2]);
+    assert_eq!(view.total, 1);
+    service.shutdown();
+}
+
+#[test]
+fn a_full_index_queue_reports_busy_and_publishes_only_the_last_accepted_view() {
+    let fixture = Fixture::slow_scan();
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+    let generation = open_ready(&fixture, &service, &mut state);
+
+    let baseline_tag = build_default_view(&service, generation);
+    let baseline = match wait_for_view(&service, baseline_tag) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(baseline.total, 300);
+    state.set_view(Some(baseline.id));
+
+    // Occupy the index lane with the slow scan, then fill its bounded queue.
+    let scan_tag = service.handle().tag(generation);
+    assert_eq!(
+        service
+            .handle()
+            .build_view(scan_tag, query_spec("body:\"needle\"")),
+        Submit::Accepted
+    );
+    state.begin_view(scan_tag);
+
+    let mut accepted = 0usize;
+    let mut busy = 0usize;
+    let mut busy_tags: Vec<RequestTag> = Vec::new();
+    let mut last = None;
+    for index in 0..256 {
+        let tag = service.handle().tag(generation);
+        let spec = query_spec(&format!("subject:\"Message {index}\""));
+        match service.handle().build_view(tag, spec) {
+            Submit::Accepted => {
+                accepted += 1;
+                state.begin_view(tag);
+                last = Some(tag);
+            }
+            Submit::Busy => {
+                busy += 1;
+                busy_tags.push(tag);
+            }
+            other => panic!("unexpected submit result {other:?}"),
+        }
+    }
+    assert!(
+        accepted > 1,
+        "requests beyond the running scan were queued, not dropped"
+    );
+    assert!(busy > 0, "a full bounded queue must report Busy");
+    let last = last.expect("at least one accepted storm request");
+    assert_eq!(
+        state.view(),
+        Some(baseline.id),
+        "the previous view stays current until the replacement publishes"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut published = false;
+    while Instant::now() < deadline {
+        let Some(event) = service.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        if let ServiceEvent::ViewBuilt { tag, .. } | ServiceEvent::ViewFailed { tag, .. } = &event {
+            assert!(
+                !busy_tags.contains(tag),
+                "a request rejected with Busy must never publish"
+            );
+            if *tag == last {
+                assert!(state.accepts(&event));
+                published = true;
+                break;
+            }
+            assert!(
+                !state.accepts(&event),
+                "an older or cancelled view must not be applied"
+            );
+        }
+    }
+    assert!(published, "the last accepted view was not published");
+    service.shutdown();
+}
+
+#[test]
+fn clearing_a_search_replaces_the_running_scan_with_the_previous_scope() {
+    let fixture = Fixture::slow_scan();
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+    let generation = open_ready(&fixture, &service, &mut state);
+
+    let baseline_tag = build_default_view(&service, generation);
+    let baseline = match wait_for_view(&service, baseline_tag) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    state.set_view(Some(baseline.id));
+
+    let scan_tag = service.handle().tag(generation);
+    assert_eq!(
+        service
+            .handle()
+            .build_view(scan_tag, query_spec("body:\"needle\"")),
+        Submit::Accepted
+    );
+    state.begin_view(scan_tag);
+
+    let progress = wait(
+        &service,
+        |event| matches!(event, ServiceEvent::Progress { tag, .. } if *tag == scan_tag),
+    );
+    assert!(state.accepts(&progress), "progress belongs to the scan");
+
+    // Clearing the field submits the baseline scope again, which supersedes
+    // and cancels the running body scan.
+    let clear_tag = service.handle().tag(generation);
+    assert_eq!(
+        service.handle().build_view(clear_tag, ViewSpec::default()),
+        Submit::Accepted
+    );
+    state.begin_view(clear_tag);
+    assert!(!state.is_current_view_request(scan_tag));
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        let Some(event) = service.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        if let ServiceEvent::ViewBuilt { tag, .. } | ServiceEvent::ViewFailed { tag, .. } = &event {
+            if *tag == scan_tag {
+                assert!(
+                    !state.accepts(&event),
+                    "the cleared scan must not replace the restored scope"
+                );
+            }
+            if *tag == clear_tag {
+                assert!(state.accepts(&event));
+                if let ServiceEvent::ViewBuilt { view, .. } = &event {
+                    assert_eq!(view.total, 300);
+                }
+                cleared = true;
+                break;
+            }
+        }
+    }
+    assert!(cleared, "the cleared scope was not restored");
+    service.shutdown();
+}
+
+#[test]
+fn reopening_archive_a_after_b_does_not_accept_b_results() {
+    let first = Fixture::messages("first.mbox", 6);
+    let second = Fixture::messages("second.mbox", 3);
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+
+    let generation_a = open_ready(&first, &service, &mut state);
+    let tag_a = build_default_view(&service, generation_a);
+    state.begin_view(tag_a);
+    let view_a = match wait_for_view(&service, tag_a) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(view_a.total, 6);
+
+    let generation_b = open_ready(&second, &service, &mut state);
+    let tag_b = build_default_view(&service, generation_b);
+    state.begin_view(tag_b);
+    let view_b = match wait_for_view(&service, tag_b) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(view_b.total, 3);
+
+    let generation_again = open_ready(&first, &service, &mut state);
+    assert!(generation_again > generation_b);
+    assert!(generation_b > generation_a);
+    let tag_again = build_default_view(&service, generation_again);
+    state.begin_view(tag_again);
+    let view_again = match wait_for_view(&service, tag_again) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(view_again.total, 6);
+
+    let stale = ServiceEvent::ViewBuilt {
+        tag: RequestTag {
+            generation: generation_b,
+            revision: 1,
+        },
+        view: view_b,
+    };
+    assert!(
+        !state.accepts(&stale),
+        "a view from the replaced archive must not be applied"
+    );
+    service.shutdown();
+}
+
+#[test]
+fn an_oversized_body_is_incomplete_not_a_silent_negative() {
+    let fixture = Fixture::with_oversized(17 * 1024 * 1024);
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+    let generation = open_ready(&fixture, &service, &mut state);
+
+    let tag = service.handle().tag(generation);
+    assert_eq!(
+        service
+            .handle()
+            .build_view(tag, query_spec("body:\"needle\"")),
+        Submit::Accepted
+    );
+    state.begin_view(tag);
+    let view = match wait_for_view(&service, tag) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(view.total, 1, "the small message still matches");
+    assert!(
+        view.truncated,
+        "the skipped oversized message makes the result incomplete"
+    );
+    service.shutdown();
+}
+
+#[test]
+fn a_completed_identical_view_is_reused() {
+    let fixture = Fixture::new();
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+    let generation = open_ready(&fixture, &service, &mut state);
+
+    let first_tag = service.handle().tag(generation);
+    assert_eq!(
+        service
+            .handle()
+            .build_view(first_tag, query_spec("subject:\"Message 1\"")),
+        Submit::Accepted
+    );
+    state.begin_view(first_tag);
+    let first = match wait_for_view(&service, first_tag) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(first.total, 1);
+
+    let second_tag = service.handle().tag(generation);
+    assert_eq!(
+        service
+            .handle()
+            .build_view(second_tag, query_spec("subject:\"Message 1\"")),
+        Submit::Accepted
+    );
+    state.begin_view(second_tag);
+    let second = match wait_for_view(&service, second_tag) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(
+        second.id, first.id,
+        "an identical completed metadata view is reused"
+    );
+    assert_eq!(second.total, 1);
+
+    let body_tag = service.handle().tag(generation);
+    assert_eq!(
+        service
+            .handle()
+            .build_view(body_tag, query_spec("body:\"Body number 2\"")),
+        Submit::Accepted
+    );
+    state.begin_view(body_tag);
+    let body = match wait_for_view(&service, body_tag) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(body.total, 1);
+
+    let body_again_tag = service.handle().tag(generation);
+    assert_eq!(
+        service
+            .handle()
+            .build_view(body_again_tag, query_spec("body:\"Body number 2\"")),
+        Submit::Accepted
+    );
+    state.begin_view(body_again_tag);
+    let body_again = match wait_for_view(&service, body_again_tag) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(
+        body_again.id, body.id,
+        "an identical completed body view is reused"
+    );
     service.shutdown();
 }

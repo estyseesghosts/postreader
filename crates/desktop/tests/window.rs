@@ -856,3 +856,38 @@ fn the_search_button_runs_after_the_field_loses_focus() {
         "the button works without field focus"
     );
 }
+
+#[test]
+fn clearing_while_a_search_is_pending_restores_the_baseline() {
+    let _guard = serial();
+    let fixture = Fixture::new(3);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 3), "the archive opened");
+
+    // Submit a body search and clear the field before the worker publishes.
+    view.update(cx, |view, cx| {
+        view.run_search("body:\"Body number 2\"", false, cx);
+        view.clear_search(cx);
+    });
+    assert!(
+        wait_for_rows(&view, cx, 3),
+        "Clear restored the baseline scope"
+    );
+    let committed = cx.read(|cx| view.read(cx).committed_query().to_string());
+    assert_eq!(committed, "", "the cleared query is the committed scope");
+    let text = cx.read(|cx| view.read(cx).search_text(cx));
+    assert_eq!(text, "", "the search field is empty");
+    let error = cx.read(|cx| view.read(cx).search_error().map(str::to_owned));
+    assert!(error.is_none(), "clear leaves no inline error: {error:?}");
+}

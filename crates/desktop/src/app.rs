@@ -1975,7 +1975,7 @@ impl AppView {
         cx.notify();
     }
 
-    fn clear_search(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
         self.search_debounce = None;
         self.search.update(cx, |field, cx| field.set_text("", cx));
         self.search_query.clear();
