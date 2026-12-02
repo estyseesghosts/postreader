@@ -287,6 +287,14 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// Reapply theme-derived highlight colours after a live theme switch.
+    pub fn theme_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.matches.is_empty() {
+            self.apply_highlights(cx);
+        }
+        cx.notify();
+    }
+
     /// Switch the representation.
     pub fn set_mode(&mut self, mode: ReaderMode, cx: &mut Context<Self>) {
         if self.mode == mode {

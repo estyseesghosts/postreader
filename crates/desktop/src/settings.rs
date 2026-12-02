@@ -219,6 +219,7 @@ pub struct Settings {
     store: Store<FileStorage>,
     value: AppSettings,
     malformed: Option<String>,
+    save_error: Option<String>,
 }
 
 impl Settings {
@@ -234,6 +235,7 @@ impl Settings {
             store,
             value,
             malformed,
+            save_error: None,
         }
     }
 
@@ -247,6 +249,13 @@ impl Settings {
     #[must_use]
     pub fn malformed(&self) -> Option<&str> {
         self.malformed.as_deref()
+    }
+
+    /// Why the last change could not be written, when it could not. The value
+    /// still applies in memory; this is a nonfatal warning.
+    #[must_use]
+    pub fn save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
     }
 
     /// The decoded-body budget, clamped to a workable value.
@@ -285,6 +294,9 @@ impl Settings {
         }
         if let Err(error) = self.store.save(&self.value) {
             tracing::warn!("settings were not written: {error}");
+            self.save_error = Some(error.to_string());
+        } else {
+            self.save_error = None;
         }
     }
 
@@ -350,3 +362,64 @@ fn canonical_key(source: &Path) -> String {
 
 /// How many recent archives the menu keeps.
 pub const MAX_RECENT: usize = 10;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use silvestris::Appearance;
+    use silvestris::ThemeFamily;
+
+    fn preference(family: ThemeFamily, appearance: Option<Appearance>) -> ThemePreference {
+        ThemePreference { family, appearance }
+    }
+
+    #[test]
+    fn every_theme_combination_round_trips_without_touching_other_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let combinations = [
+            (ThemeFamily::Aqua, Some(Appearance::Light)),
+            (ThemeFamily::Aqua, Some(Appearance::Dark)),
+            (ThemeFamily::Geist, Some(Appearance::Light)),
+            (ThemeFamily::Geist, Some(Appearance::Dark)),
+            (ThemeFamily::Aqua, None),
+        ];
+        for (family, appearance) in combinations {
+            let mut settings = Settings::load(&path);
+            settings.update(|value| {
+                value.theme = preference(family, appearance);
+                value.preview_budget_mb = 9;
+                value.default_sort = SortPreference::Subject;
+                value.bookmarks.insert("archive".into(), vec![3, 9]);
+            });
+            assert!(settings.save_error().is_none());
+            let loaded = Settings::load(&path);
+            assert_eq!(loaded.value().theme, preference(family, appearance));
+            assert_eq!(loaded.value().preview_budget_mb, 9);
+            assert_eq!(loaded.value().default_sort, SortPreference::Subject);
+            assert_eq!(loaded.value().bookmarks.get("archive"), Some(&vec![3, 9]));
+        }
+    }
+
+    #[test]
+    fn a_malformed_document_is_not_overwritten_by_a_theme_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{ not json").expect("write malformed");
+        let mut settings = Settings::load(&path);
+        assert!(settings.malformed().is_some());
+        settings.update(|value| {
+            value.theme = preference(ThemeFamily::Geist, Some(Appearance::Dark));
+        });
+        assert!(settings.save_error().is_some());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            "{ not json"
+        );
+        assert_eq!(
+            settings.value().theme,
+            preference(ThemeFamily::Geist, Some(Appearance::Dark)),
+            "the change still applies in memory"
+        );
+    }
+}

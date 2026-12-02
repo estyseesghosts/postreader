@@ -18,6 +18,10 @@ use mbox_desktop::app::ExportKind;
 use mbox_desktop::reader::ReaderMode;
 use mbox_desktop::settings::Settings;
 use mbox_viewer::session::ArchiveSession;
+use silvestris::ActiveTheme;
+use silvestris::Appearance;
+use silvestris::ThemeFamily;
+use silvestris::ThemePreference;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -649,6 +653,63 @@ fn the_action_menu_opens_without_an_archive() {
         "Escape dismisses the action menu"
     );
     let _ = view;
+}
+
+#[test]
+fn theme_commands_apply_immediately_and_persist() {
+    let _guard = serial();
+    let fixture = Fixture::new(1);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let settings_path = fixture.dir.path().join("settings.json");
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    view.update(cx, |view, cx| {
+        view.set_theme_family(ThemeFamily::Geist, cx);
+        view.set_appearance(Some(Appearance::Dark), cx);
+    });
+    draw(cx);
+    assert_eq!(
+        cx.read(|cx| cx.theme().id.family),
+        ThemeFamily::Geist,
+        "the family changed in this window without reopening it"
+    );
+    assert_eq!(
+        cx.read(|cx| cx.theme().id.appearance),
+        Appearance::Dark,
+        "the appearance changed immediately"
+    );
+    let saved = Settings::load(&settings_path);
+    assert_eq!(
+        saved.value().theme,
+        ThemePreference {
+            family: ThemeFamily::Geist,
+            appearance: Some(Appearance::Dark),
+        }
+    );
+
+    // A preferences sheet opened before the theme changed must not restore an
+    // old draft when it saves its unrelated fields.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_preferences(window, cx));
+    });
+    draw(cx);
+    view.update(cx, |view, cx| {
+        view.set_theme_family(ThemeFamily::Aqua, cx);
+        view.set_appearance(Some(Appearance::Light), cx);
+    });
+    draw(cx);
+    let saved = Settings::load(&settings_path);
+    assert_eq!(saved.value().theme.family, ThemeFamily::Aqua);
+    assert_eq!(saved.value().theme.appearance, Some(Appearance::Light));
 }
 
 #[test]

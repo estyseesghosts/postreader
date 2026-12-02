@@ -30,9 +30,6 @@ use silvestris::modal::ModalResult;
 use silvestris::modal::ModalSession;
 use silvestris::sheet;
 use silvestris::ActiveTheme;
-use silvestris::Appearance;
-use silvestris::ThemeFamily;
-use silvestris::ThemePreference;
 
 use crate::settings::AppSettings;
 use crate::settings::DirectionPreference;
@@ -110,21 +107,6 @@ impl PreferencesSheet {
             sheet._subscriptions.push(subscription);
         }
         sheet
-    }
-
-    fn family_index(&self) -> usize {
-        match self.draft.theme.family {
-            ThemeFamily::Aqua => 0,
-            ThemeFamily::Geist => 1,
-        }
-    }
-
-    fn appearance_index(&self) -> usize {
-        match self.draft.theme.appearance {
-            None => 0,
-            Some(Appearance::Light) => 1,
-            Some(Appearance::Dark) => 2,
-        }
     }
 
     fn layout_index(&self) -> usize {
@@ -228,42 +210,6 @@ fn valid_date_format(pattern: &str) -> bool {
 impl Render for PreferencesSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let family = RadioGroup::new(
-            "pref-family",
-            "Theme family",
-            vec![RadioOption::new("Aqua"), RadioOption::new("Geist")],
-        )
-        .size(ControlSize::Small)
-        .selected(Some(self.family_index()))
-        .on_select(cx.listener(|sheet, index: &usize, _, cx| {
-            sheet.draft.theme.family = match index {
-                1 => ThemeFamily::Geist,
-                _ => ThemeFamily::Aqua,
-            };
-            cx.notify();
-        }));
-        let appearance = RadioGroup::new(
-            "pref-appearance",
-            "Appearance",
-            vec![
-                RadioOption::new("Follow system"),
-                RadioOption::new("Light"),
-                RadioOption::new("Dark"),
-            ],
-        )
-        .size(ControlSize::Small)
-        .selected(Some(self.appearance_index()))
-        .on_select(cx.listener(|sheet, index: &usize, _, cx| {
-            sheet.draft.theme = ThemePreference {
-                family: sheet.draft.theme.family,
-                appearance: match index {
-                    1 => Some(Appearance::Light),
-                    2 => Some(Appearance::Dark),
-                    _ => None,
-                },
-            };
-            cx.notify();
-        }));
         let layout = RadioGroup::new(
             "pref-layout",
             "Layout",
@@ -423,8 +369,6 @@ impl Render for PreferencesSheet {
             .max_h(px(560.))
             .overflow_y_scroll()
             .text_color(silvestris::convert::hsla(theme.colors.text))
-            .child(family)
-            .child(appearance)
             .child(layout)
             .child(sidebar)
             .child(

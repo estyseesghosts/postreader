@@ -105,6 +105,9 @@ use silvestris::standard_menus::ids as menu_ids;
 use silvestris::standard_menus::StandardMenus;
 use silvestris::standard_windows::AppMetadata;
 use silvestris::ActiveTheme;
+use silvestris::Appearance;
+use silvestris::ThemeFamily;
+use silvestris::ThemePreference;
 
 use crate::details::DetailsEvent;
 use crate::details::DetailsSection;
@@ -176,6 +179,16 @@ pub mod ids {
     pub const LAYOUT_LIST: &str = "view.layout-list";
     /// Prefix of the Open Recent commands.
     pub const RECENT: &str = "file.recent.";
+    /// Aqua theme family.
+    pub const THEME_AQUA: &str = "theme.aqua";
+    /// Geist theme family.
+    pub const THEME_GEIST: &str = "theme.geist";
+    /// Follow the operating system's light/dark appearance.
+    pub const APPEARANCE_SYSTEM: &str = "theme.appearance-system";
+    /// Force the light appearance.
+    pub const APPEARANCE_LIGHT: &str = "theme.appearance-light";
+    /// Force the dark appearance.
+    pub const APPEARANCE_DARK: &str = "theme.appearance-dark";
     /// Standard Help.
     pub const HELP: &str = "help.show";
 }
@@ -633,6 +646,21 @@ impl AppView {
         let merge = cx.listener(|view, _: &CommandId, window, cx| view.merge_mailboxes(window, cx));
         let preferences =
             cx.listener(|view, _: &CommandId, window, cx| view.open_preferences(window, cx));
+        let theme_aqua = cx.listener(|view, _: &CommandId, _, cx| {
+            view.set_theme_family(ThemeFamily::Aqua, cx);
+        });
+        let theme_geist = cx.listener(|view, _: &CommandId, _, cx| {
+            view.set_theme_family(ThemeFamily::Geist, cx);
+        });
+        let appearance_system = cx.listener(|view, _: &CommandId, _, cx| {
+            view.set_appearance(None, cx);
+        });
+        let appearance_light = cx.listener(|view, _: &CommandId, _, cx| {
+            view.set_appearance(Some(Appearance::Light), cx);
+        });
+        let appearance_dark = cx.listener(|view, _: &CommandId, _, cx| {
+            view.set_appearance(Some(Appearance::Dark), cx);
+        });
         self.commands.update(cx, |registry, cx| {
             Self::add_command(
                 registry,
@@ -800,6 +828,41 @@ impl AppView {
                 registry,
                 CommandDescriptor::action(menu_ids::PREFERENCES, "Preferences\u{2026}"),
                 preferences,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::radio(ids::THEME_AQUA, "Aqua", "theme.family", true),
+                theme_aqua,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::radio(ids::THEME_GEIST, "Geist", "theme.family", false),
+                theme_geist,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::radio(
+                    ids::APPEARANCE_SYSTEM,
+                    "Follow System",
+                    "theme.appearance",
+                    true,
+                ),
+                appearance_system,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::radio(ids::APPEARANCE_LIGHT, "Light", "theme.appearance", false),
+                appearance_light,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::radio(ids::APPEARANCE_DARK, "Dark", "theme.appearance", false),
+                appearance_dark,
                 cx,
             );
         });
@@ -2332,16 +2395,59 @@ impl AppView {
 
     fn preferences_event(&mut self, event: &PreferencesEvent, cx: &mut Context<Self>) {
         let PreferencesEvent::Save(draft) = event;
-        let draft = draft.as_ref().clone();
-        let theme = draft.theme;
+        let mut draft = draft.as_ref().clone();
+        // Appearance is owned by the action menu. A sheet opened earlier must
+        // not restore a stale theme when it saves its unrelated fields.
+        draft.theme = self.settings.value().theme;
         self.settings.replace(draft);
-        silvestris::set_theme_preference(theme, cx);
         self.session
             .set_preview_options(preview_read_options(self.settings.preview_budget_mb()));
         self.sync_recent(cx);
         self.sync_view_commands(cx);
-        self.status = "Preferences saved.".into();
+        self.status = match self.settings.save_error() {
+            Some(error) => format!("Preferences applied, but could not be saved: {error}").into(),
+            None => "Preferences saved.".into(),
+        };
         self.update_status(cx);
+    }
+
+    pub fn set_theme_family(&mut self, family: ThemeFamily, cx: &mut Context<Self>) {
+        self.apply_theme_preference(|theme| theme.family = family, cx);
+    }
+
+    pub fn set_appearance(&mut self, appearance: Option<Appearance>, cx: &mut Context<Self>) {
+        self.apply_theme_preference(|theme| theme.appearance = appearance, cx);
+    }
+
+    /// One route for every theme change: persist, apply through Silvestris and
+    /// refresh the presentation values the widgets cached at construction.
+    fn apply_theme_preference(
+        &mut self,
+        change: impl FnOnce(&mut ThemePreference),
+        cx: &mut Context<Self>,
+    ) {
+        let mut theme = self.settings.value().theme;
+        change(&mut theme);
+        if theme == self.settings.value().theme {
+            return;
+        }
+        self.settings.update(|settings| settings.theme = theme);
+        silvestris::set_theme_preference(theme, cx);
+        self.theme_changed(cx);
+        self.sync_view_commands(cx);
+        self.status = match self.settings.save_error() {
+            Some(error) => format!("Appearance changed, but could not be saved: {error}").into(),
+            None => "Appearance updated.".into(),
+        };
+        cx.notify();
+    }
+
+    fn theme_changed(&mut self, cx: &mut Context<Self>) {
+        let row_height = cx.theme().metrics.table_row_height;
+        self.table
+            .update(cx, |table, cx| table.set_row_height(row_height, cx));
+        self.reader
+            .update(cx, |reader, cx| reader.theme_changed(cx));
     }
 
     fn clear_marks(&mut self, cx: &mut Context<Self>) {
@@ -2710,6 +2816,7 @@ impl AppView {
         let threaded = self.settings.value().threaded;
         let marks = self.list_only == Some(OnlyList::Marks);
         let bookmarks = self.list_only == Some(OnlyList::Bookmarks);
+        let theme = self.settings.value().theme;
         self.commands.update(cx, |registry, cx| {
             for descriptor in [
                 CommandDescriptor::toggle(ids::SIDEBAR, "Show Sidebar", sidebar)
@@ -2735,6 +2842,36 @@ impl AppView {
                     "List Only",
                     "layout",
                     layout == LayoutMode::List,
+                ),
+                CommandDescriptor::radio(
+                    ids::THEME_AQUA,
+                    "Aqua",
+                    "theme.family",
+                    theme.family == ThemeFamily::Aqua,
+                ),
+                CommandDescriptor::radio(
+                    ids::THEME_GEIST,
+                    "Geist",
+                    "theme.family",
+                    theme.family == ThemeFamily::Geist,
+                ),
+                CommandDescriptor::radio(
+                    ids::APPEARANCE_SYSTEM,
+                    "Follow System",
+                    "theme.appearance",
+                    theme.appearance.is_none(),
+                ),
+                CommandDescriptor::radio(
+                    ids::APPEARANCE_LIGHT,
+                    "Light",
+                    "theme.appearance",
+                    theme.appearance == Some(Appearance::Light),
+                ),
+                CommandDescriptor::radio(
+                    ids::APPEARANCE_DARK,
+                    "Dark",
+                    "theme.appearance",
+                    theme.appearance == Some(Appearance::Dark),
                 ),
             ] {
                 if let Err(error) = registry.publish(descriptor, cx) {
@@ -2838,6 +2975,32 @@ impl AppView {
             if has(id) {
                 entries.push(command(id));
             }
+        }
+
+        let mut appearance = Vec::new();
+        for id in [ids::THEME_AQUA, ids::THEME_GEIST] {
+            if has(id) {
+                appearance.push(command(id));
+            }
+        }
+        let modes: Vec<MenuEntry> = [
+            ids::APPEARANCE_SYSTEM,
+            ids::APPEARANCE_LIGHT,
+            ids::APPEARANCE_DARK,
+        ]
+        .iter()
+        .filter(|id| has(id))
+        .map(|id| command(id))
+        .collect();
+        if !appearance.is_empty() && !modes.is_empty() {
+            appearance.push(MenuEntry::Separator);
+        }
+        appearance.extend(modes);
+        if !appearance.is_empty() {
+            entries.push(MenuEntry::Submenu {
+                label: "Appearance".into(),
+                entries: appearance,
+            });
         }
 
         entries.push(MenuEntry::Separator);
