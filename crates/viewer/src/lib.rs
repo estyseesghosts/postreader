@@ -7,5 +7,6 @@
 #![forbid(unsafe_code)]
 
 pub mod format;
+pub mod search;
 pub mod session;
 pub mod state;

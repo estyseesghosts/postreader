@@ -54,6 +54,7 @@ use crate::preview::Preview;
 use crate::preview::RawPage;
 use crate::preview::ReadOptions;
 use crate::progress::CancelToken;
+use crate::progress::JobKind;
 use crate::progress::Progress;
 use crate::progress::ProgressSink;
 use crate::row::Row;
@@ -138,6 +139,14 @@ pub enum ServiceEvent {
         tag: RequestTag,
         /// The published view.
         view: ViewInfo,
+    },
+    /// A view request failed. Distinct from other jobs so a preview or export
+    /// failure cannot end a search.
+    ViewFailed {
+        /// Request that failed.
+        tag: RequestTag,
+        /// Why.
+        error: ArchiveError,
     },
     /// The labels recorded in the archive and how many messages carry each.
     Labels {
@@ -256,6 +265,7 @@ impl ServiceEvent {
             Self::Opened(info) => Some(info.generation),
             Self::OpenFailed { generation, .. } | Self::Closed { generation } => Some(*generation),
             Self::ViewBuilt { tag, .. }
+            | Self::ViewFailed { tag, .. }
             | Self::Labels { tag, .. }
             | Self::Page { tag, .. }
             | Self::Preview { tag, .. }
@@ -353,6 +363,7 @@ pub struct SessionState {
     next_generation: u64,
     lifecycle: Lifecycle,
     view: Option<u64>,
+    view_request: Option<RequestTag>,
     selection: Option<u64>,
 }
 
@@ -396,6 +407,21 @@ impl SessionState {
         self.view
     }
 
+    /// The newest view request that was accepted by the worker.
+    pub fn view_request(&self) -> Option<RequestTag> {
+        self.view_request
+    }
+
+    /// Record the accepted view request; older completions are stale.
+    pub fn begin_view(&mut self, tag: RequestTag) {
+        self.view_request = Some(tag);
+    }
+
+    /// Whether `tag` is the newest accepted view request.
+    pub fn is_current_view_request(&self, tag: RequestTag) -> bool {
+        self.view_request == Some(tag)
+    }
+
     /// The message currently selected.
     pub fn selection(&self) -> Option<u64> {
         self.selection
@@ -417,6 +443,7 @@ impl SessionState {
         let generation = Generation(self.next_generation);
         self.lifecycle = Lifecycle::Opening { generation };
         self.view = None;
+        self.view_request = None;
         self.selection = None;
         generation
     }
@@ -426,6 +453,7 @@ impl SessionState {
         let generation = self.generation()?;
         self.lifecycle = Lifecycle::Closing { generation };
         self.view = None;
+        self.view_request = None;
         self.selection = None;
         Some(generation)
     }
@@ -492,8 +520,10 @@ impl SessionState {
                 self.accepts_tag(*tag) && self.selection == Some(*sequence)
             }
             ServiceEvent::Progress { tag, .. } => self.generation() == Some(tag.generation),
-            ServiceEvent::ViewBuilt { tag, .. }
-            | ServiceEvent::Labels { tag, .. }
+            ServiceEvent::ViewBuilt { tag, .. } | ServiceEvent::ViewFailed { tag, .. } => {
+                self.accepts_tag(*tag) && self.is_current_view_request(*tag)
+            }
+            ServiceEvent::Labels { tag, .. }
             | ServiceEvent::Exported { tag, .. }
             | ServiceEvent::AttachmentSaved { tag, .. }
             | ServiceEvent::AttachmentsExported { tag, .. }
@@ -533,6 +563,7 @@ pub struct ServiceHandle {
     reader_control: Arc<JobControl>,
     background_control: Arc<JobControl>,
     next_revision: AtomicU64,
+    latest_view: Arc<AtomicU64>,
 }
 
 impl ServiceHandle {
@@ -575,7 +606,16 @@ impl ServiceHandle {
 
     /// Build a view (search, sort or thread projection).
     pub fn build_view(&self, tag: RequestTag, spec: ViewSpec) -> Submit {
-        self.submit(&self.index, Command::BuildView { tag, spec })
+        let submit = self.submit(&self.index, Command::BuildView { tag, spec });
+        if submit == Submit::Accepted {
+            // Only an accepted request supersedes the previous one. The lane
+            // compares revisions with `<` rather than `==`: it may dequeue this
+            // command before this store runs, and an equality check would then
+            // silently drop the newest request.
+            self.latest_view.store(tag.revision, Ordering::Relaxed);
+            self.index_control.cancel_view_before(tag.revision);
+        }
+        submit
     }
 
     /// List the archive's labels and their counts.
@@ -754,12 +794,14 @@ impl ArchiveService {
         let index_control = Arc::new(JobControl::default());
         let reader_control = Arc::new(JobControl::default());
         let background_control = Arc::new(JobControl::default());
+        let latest_view = Arc::new(AtomicU64::new(0));
 
         let mut threads = Vec::with_capacity(3);
         let index_events = event_sender.clone();
         let index_reader = reader_sender.clone();
         let index_background = background_sender.clone();
         let index_cancel = Arc::clone(&index_control);
+        let index_views = Arc::clone(&latest_view);
         threads.push(spawn("mbox-index", move || {
             index_lane(
                 index_receiver,
@@ -767,6 +809,7 @@ impl ArchiveService {
                 index_reader,
                 index_background,
                 index_cancel,
+                index_views,
             )
         })?);
         let reader_events = event_sender.clone();
@@ -788,6 +831,7 @@ impl ArchiveService {
                 reader_control,
                 background_control,
                 next_revision: AtomicU64::new(0),
+                latest_view,
             },
             events: event_receiver,
             threads,
@@ -843,10 +887,12 @@ struct JobControl {
 struct JobState {
     cancelled: bool,
     token: Option<CancelToken>,
+    kind: Option<JobKind>,
+    revision: u64,
 }
 
 impl JobControl {
-    fn begin(&self) -> CancelToken {
+    fn begin(&self, kind: JobKind, revision: u64) -> CancelToken {
         let Ok(mut state) = self.state.lock() else {
             // A poisoned slot means some other job panicked; cancelling is the
             // only safe interpretation.
@@ -859,6 +905,8 @@ impl JobControl {
             token.cancel();
         }
         state.cancelled = false;
+        state.kind = Some(kind);
+        state.revision = revision;
         state.token = Some(token.clone());
         token
     }
@@ -880,6 +928,23 @@ impl JobControl {
         };
         if let Some(token) = &state.token {
             token.cancel();
+        }
+    }
+
+    /// Cancel a running view older than `revision`, leaving an open, rebuild
+    /// or export job alone.
+    fn cancel_view_before(&self, revision: u64) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        if matches!(
+            state.kind,
+            Some(JobKind::Searching) | Some(JobKind::Threading)
+        ) && state.revision < revision
+        {
+            if let Some(token) = &state.token {
+                token.cancel();
+            }
         }
     }
 }
@@ -972,6 +1037,7 @@ fn index_lane(
     reader: SyncSender<Command>,
     background: SyncSender<Command>,
     control: Arc<JobControl>,
+    latest_view: Arc<AtomicU64>,
 ) {
     let mut open: Option<(Generation, ArchiveIndex)> = None;
     for command in receiver {
@@ -990,7 +1056,7 @@ fn index_lane(
                         generation: old_generation,
                     });
                 }
-                let token = control.begin();
+                let token = control.begin(JobKind::Indexing, 0);
                 let mut progress = EventProgress::new(
                     events.clone(),
                     RequestTag {
@@ -1048,9 +1114,15 @@ fn index_lane(
                 }
             }
             Command::BuildView { tag, spec } => {
+                if tag.revision < latest_view.load(Ordering::Relaxed) {
+                    // A newer accepted request already superseded this one.
+                    // A request equal to (or newer than) the recorded revision
+                    // still runs: the UI may not have stored this tag yet.
+                    continue;
+                }
                 let Some((generation, index)) = open.as_ref() else {
                     if events
-                        .send(ServiceEvent::RequestFailed {
+                        .send(ServiceEvent::ViewFailed {
                             tag,
                             error: not_open(),
                         })
@@ -1063,12 +1135,12 @@ fn index_lane(
                 if *generation != tag.generation {
                     continue;
                 }
-                let token = control.begin();
+                let token = control.begin(JobKind::Searching, tag.revision);
                 let mut progress = EventProgress::new(events.clone(), tag);
                 let result = index.build_view(&spec, &mut progress, &token);
                 let event = match result {
                     Ok(view) => ServiceEvent::ViewBuilt { tag, view },
-                    Err(error) => ServiceEvent::RequestFailed { tag, error },
+                    Err(error) => ServiceEvent::ViewFailed { tag, error },
                 };
                 if events.send(event).is_err() {
                     return;
@@ -1290,7 +1362,7 @@ fn background_lane(
                 let Some(reader) = reader_for(&open, tag, &events, &unavailable) else {
                     continue;
                 };
-                let token = control.begin();
+                let token = control.begin(JobKind::Exporting, 0);
                 let mut progress = EventProgress::new(events.clone(), tag);
                 let event = match export(
                     reader,
@@ -1354,7 +1426,7 @@ fn background_lane(
                 let Some(reader) = reader_for(&open, tag, &events, &unavailable) else {
                     continue;
                 };
-                let token = control.begin();
+                let token = control.begin(JobKind::Exporting, 0);
                 let mut progress = EventProgress::new(events.clone(), tag);
                 let event = match export_attachments(
                     reader,
@@ -1397,7 +1469,7 @@ fn background_lane(
                 cache_root,
                 options,
             } => {
-                let token = control.begin();
+                let token = control.begin(JobKind::Merging, 0);
                 let mut progress = MergeProgressSink {
                     events: events.clone(),
                 };
@@ -1656,13 +1728,94 @@ mod tests {
     }
 
     #[test]
+    fn only_the_newest_accepted_view_request_is_applied() {
+        let mut state = SessionState::new();
+        let generation = state.begin_open();
+        assert!(state.apply(&ServiceEvent::Opened(opened(generation, "a.mbox"))));
+        let first = RequestTag {
+            generation,
+            revision: 1,
+        };
+        let second = RequestTag {
+            generation,
+            revision: 2,
+        };
+        state.begin_view(first);
+        state.begin_view(second);
+        let view = ViewInfo {
+            id: 9,
+            spec: ViewSpec::default(),
+            total: 2,
+            complete: true,
+            truncated: false,
+        };
+        assert!(!state.accepts(&ServiceEvent::ViewBuilt {
+            tag: first,
+            view: view.clone(),
+        }));
+        assert!(!state.accepts(&ServiceEvent::ViewFailed {
+            tag: first,
+            error: ArchiveError::Cancelled,
+        }));
+        assert!(state.accepts(&ServiceEvent::ViewBuilt {
+            tag: second,
+            view: view.clone(),
+        }));
+        state.set_view(Some(view.id));
+        assert!(state.accepts(&ServiceEvent::ViewFailed {
+            tag: second,
+            error: ArchiveError::Cancelled,
+        }));
+    }
+
+    #[test]
+    fn a_new_open_clears_the_pending_view_request() {
+        let mut state = SessionState::new();
+        let first = state.begin_open();
+        assert!(state.apply(&ServiceEvent::Opened(opened(first, "a.mbox"))));
+        let tag = RequestTag {
+            generation: first,
+            revision: 3,
+        };
+        state.begin_view(tag);
+        let second = state.begin_open();
+        assert!(!state.accepts(&ServiceEvent::ViewBuilt {
+            tag,
+            view: ViewInfo {
+                id: 1,
+                spec: ViewSpec::default(),
+                total: 0,
+                complete: true,
+                truncated: false,
+            },
+        }));
+        assert_eq!(state.generation(), Some(second));
+    }
+
+    #[test]
+    fn cancelling_an_old_view_leaves_a_newer_one_and_indexing_alone() {
+        let control = JobControl::default();
+        let older = control.begin(JobKind::Searching, 1);
+        control.cancel_view_before(2);
+        assert!(older.is_cancelled());
+
+        let newer = control.begin(JobKind::Searching, 3);
+        control.cancel_view_before(2);
+        assert!(!newer.is_cancelled());
+
+        let indexing = control.begin(JobKind::Indexing, 0);
+        control.cancel_view_before(4);
+        assert!(!indexing.is_cancelled());
+    }
+
+    #[test]
     fn a_cancel_before_a_job_begins_is_not_lost() {
         let control = JobControl::default();
         control.cancel();
-        let token = control.begin();
+        let token = control.begin(JobKind::Searching, 1);
         assert!(token.is_cancelled());
         // The flag is consumed once.
-        let next = control.begin();
+        let next = control.begin(JobKind::Searching, 2);
         assert!(!next.is_cancelled());
     }
 }

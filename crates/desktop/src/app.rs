@@ -44,6 +44,7 @@ use mbox_archive::Row;
 use mbox_archive::SortKey;
 use mbox_archive::ViewSpec;
 use mbox_viewer::format;
+use mbox_viewer::search;
 use mbox_viewer::session::ArchiveSession;
 use mbox_viewer::session::SessionError;
 use mbox_viewer::session::SessionUpdate;
@@ -299,20 +300,6 @@ fn filter_field(
     })
 }
 
-/// A filter value as an upstream query term. Whitespace needs quotes, which
-/// make the upstream parser treat the value as one phrase.
-fn field_term(field: &str, value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    if value.chars().any(char::is_whitespace) {
-        Some(format!("{field}:\"{value}\""))
-    } else {
-        Some(format!("{field}:{value}"))
-    }
-}
-
 /// A small caption above one filter field.
 fn label_control(label: &'static str, control: Entity<TextField>) -> AnyElement {
     div()
@@ -475,7 +462,7 @@ impl AppView {
             to: filter_field(window, cx, "To"),
             cc: filter_field(window, cx, "Cc"),
             subject: filter_field(window, cx, "Subject"),
-            body: filter_field(window, cx, "Body"),
+            body: filter_field(window, cx, "Message contents"),
             label: filter_field(window, cx, "Label"),
             filename: filter_field(window, cx, "Filename"),
             after: filter_field(window, cx, "After 2024-01-01"),
@@ -914,6 +901,12 @@ impl AppView {
         self.search_error.as_deref()
     }
 
+    /// The text currently in the search field.
+    #[must_use]
+    pub fn search_text(&self, cx: &App) -> String {
+        self.search.read(cx).text().to_string()
+    }
+
     /// The number of messages marked in this session.
     #[must_use]
     pub fn mark_count(&self) -> usize {
@@ -940,7 +933,7 @@ impl AppView {
         self.settings
             .update(|settings| settings.threaded = threaded);
         self.sync_view_commands(cx);
-        self.request_current_view(cx);
+        self.refresh_view(cx);
     }
 
     /// Show the session marks list, or return to the previous scope.
@@ -953,7 +946,7 @@ impl AppView {
         self.show_only(OnlyList::Bookmarks, cx);
     }
 
-    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.read(cx).focus_handle(cx).focus(window, cx);
     }
 
@@ -1005,7 +998,7 @@ impl AppView {
                 self.sync_recent(cx);
                 self.rebuild_sources(cx);
                 self.status = format!("Opening {}\u{2026}", display_name(&info.source)).into();
-                self.request_current_view(cx);
+                self.refresh_view(cx);
                 self.sync_view_commands(cx);
                 if let Err(error) = self.session.request_labels() {
                     self.report_session(error, cx);
@@ -1042,15 +1035,36 @@ impl AppView {
                 let count = usize::try_from(view.total).unwrap_or(usize::MAX);
                 self.view_total = view.total;
                 self.search_pending = false;
+                self.search_error = None;
+                self.lead = None;
+                self.selected_count = 0;
                 self.keys.borrow_mut().clear();
+                self.session.select(None);
+                self.reader.update(cx, |reader, cx| reader.clear(cx));
                 self.rows.update(cx, |rows, cx| {
+                    rows.clear_selection();
                     rows.set_shape(view.id, count);
                     cx.notify();
                 });
+                self.status = if count == 0 {
+                    "No matching messages".into()
+                } else {
+                    String::new().into()
+                };
                 self.update_status(cx);
                 if let Err(error) = self.session.request_page(0, FIRST_PAGE) {
                     self.report_session(error, cx);
                 }
+            }
+            SessionUpdate::ViewFailed(message) => {
+                self.search_pending = false;
+                self.search_error = Some(message.clone());
+                self.last_error = Some(message.clone());
+                self.status = format!(
+                    "The search failed; still showing the previous {} messages: {message}",
+                    self.view_total
+                )
+                .into();
             }
             SessionUpdate::Labels(labels) => {
                 self.labels = labels;
@@ -1343,6 +1357,11 @@ impl AppView {
     }
 
     fn update_status(&mut self, cx: &mut Context<Self>) {
+        if self.view_total == 0 {
+            self.status = "No matching messages".into();
+            cx.notify();
+            return;
+        }
         let scope = match &self.scope {
             Scope::All => "All Messages".to_string(),
             Scope::Label(label) => label.clone(),
@@ -1476,10 +1495,10 @@ impl AppView {
         self.within_active = false;
         self.within_view = None;
         self.sync_view_commands(cx);
-        self.request_current_view(cx);
+        self.refresh_view(cx);
     }
 
-    fn request_current_view(&mut self, cx: &mut Context<Self>) {
+    fn view_spec(&self) -> ViewSpec {
         let label = match &self.scope {
             Scope::All => None,
             Scope::Label(label) => Some(label.clone()),
@@ -1490,15 +1509,12 @@ impl AppView {
         } else {
             None
         };
-        if self.within_active {
-            self.within_view = within;
-        }
         let only = match self.list_only {
             Some(OnlyList::Marks) => Some(self.marks.borrow().iter().copied().collect()),
             Some(OnlyList::Bookmarks) => Some(self.bookmarks.borrow().iter().copied().collect()),
             None => None,
         };
-        let spec = ViewSpec {
+        ViewSpec {
             query: if only.is_some() {
                 String::new()
             } else {
@@ -1510,22 +1526,37 @@ impl AppView {
             threaded: self.settings.value().threaded,
             within: if only.is_some() { None } else { within },
             only,
-        };
-        self.lead = None;
-        self.selected_count = 0;
-        self.rows.update(cx, |rows, cx| {
-            rows.clear_selection();
-            cx.notify();
-        });
+        }
+    }
+
+    /// Submit the current scope's view. The previous rows stay until the new
+    /// view is published, so a busy lane never blanks the list.
+    fn request_current_view(&mut self, cx: &mut Context<Self>) -> Result<(), SessionError> {
+        if self.within_active {
+            self.within_view = self
+                .within_view
+                .or_else(|| self.session.view().map(|view| view.id));
+        }
+        let spec = self.view_spec();
         self.status = if self.search_query.is_empty() {
             "Building the view\u{2026}".into()
         } else {
             "Searching\u{2026}".into()
         };
-        if let Err(error) = self.session.request_view(spec) {
-            self.report_session(error, cx);
+        let result = self.session.request_view(spec);
+        if result.is_err() {
+            self.search_pending = false;
         }
         cx.notify();
+        result
+    }
+
+    /// Restart the view after a non-search control changed, reporting a busy
+    /// or closed lane without discarding the visible results.
+    fn refresh_view(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.request_current_view(cx) {
+            self.report_session(error, cx);
+        }
     }
 
     fn apply_filters(&mut self, cx: &mut Context<Self>) {
@@ -1539,8 +1570,15 @@ impl AppView {
             ("label", &self.filters.label),
             ("filename", &self.filters.filename),
         ] {
-            if let Some(term) = field_term(field, control.read(cx).text()) {
-                terms.push(term);
+            let value = control.read(cx).text().to_string();
+            match search::field_term(field, &value) {
+                Ok(Some(term)) => terms.push(term),
+                Ok(None) => {}
+                Err(error) => {
+                    self.search_error = Some(error);
+                    cx.notify();
+                    return;
+                }
             }
         }
         for (prefix, control) in [
@@ -1548,9 +1586,15 @@ impl AppView {
             ("before", &self.filters.before),
             ("size", &self.filters.size),
         ] {
-            let value = control.read(cx).text().trim();
-            if !value.is_empty() {
-                terms.push(format!("{prefix}:{value}"));
+            let value = control.read(cx).text().to_string();
+            match search::filter_term(prefix, &value) {
+                Ok(Some(term)) => terms.push(term),
+                Ok(None) => {}
+                Err(error) => {
+                    self.search_error = Some(error);
+                    cx.notify();
+                    return;
+                }
             }
         }
         if self.filter_attachments {
@@ -1568,6 +1612,13 @@ impl AppView {
         } else {
             format!("{current} {addition}")
         };
+        if let Some(term) = query_problems(&combined).first() {
+            self.search_error = Some(format!(
+                "The filters cannot be combined with the current search: {term}."
+            ));
+            cx.notify();
+            return;
+        }
         self.search
             .update(cx, |field, cx| field.set_text(combined, cx));
         self.filters_open = false;
@@ -1594,11 +1645,11 @@ impl AppView {
             }));
         let mut first = div().flex().items_end().gap(px(6.));
         for (label, control) in [
-            ("From", &self.filters.from),
+            ("Sender (From)", &self.filters.from),
             ("To", &self.filters.to),
             ("Cc", &self.filters.cc),
             ("Subject", &self.filters.subject),
-            ("Body", &self.filters.body),
+            ("Message Contents", &self.filters.body),
         ] {
             first = first.child(label_control(label, control.clone()));
         }
@@ -1677,6 +1728,19 @@ impl AppView {
             cx.notify();
         }));
         let error = self.search_error.clone();
+        let draft = search.read(cx).text().trim().to_string();
+        let hint = if self.search_pending {
+            Some("Searching\u{2026}".to_string())
+        } else if !draft.is_empty() && draft != self.search_query {
+            if query_needs_body_scan(&draft) {
+                Some("Press Return or Search to scan message contents.".to_string())
+            } else {
+                Some("Press Return or Search to run this search.".to_string())
+            }
+        } else {
+            None
+        };
+        let searching = self.search_pending;
         let mut history_list = div().flex().flex_wrap().gap(px(4.));
         if self.history_open {
             for (index, query) in self.search_history.iter().take(8).cloned().enumerate() {
@@ -1702,6 +1766,7 @@ impl AppView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .child(div().flex_1().min_w(px(180.)).child(search))
@@ -1712,6 +1777,22 @@ impl AppView {
                     .child(syntax)
                     .child(filters),
             )
+            .when(searching, |row| {
+                row.child(
+                    div()
+                        .text_size(px(theme.type_.size_small))
+                        .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
+                        .child("Searching\u{2026}"),
+                )
+            })
+            .when_some(hint.filter(|_| !searching), |row, hint| {
+                row.child(
+                    div()
+                        .text_size(px(theme.type_.size_small))
+                        .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
+                        .child(hint),
+                )
+            })
             .when(self.history_open, |row| row.child(history_list))
             .when_some(error, |row, error| {
                 row.child(
@@ -1765,11 +1846,22 @@ impl AppView {
         {
             return;
         }
+        let generation = self.session.generation();
+        let expected = text;
         self.search_debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
-            let _ = this.update(cx, |view, cx| view.commit_search(cx));
+            let _ = this.update(cx, |view, cx| {
+                if view.session.generation() != generation {
+                    return;
+                }
+                let current = view.search.read(cx).text().trim().to_string();
+                if current != expected || !query_problems(&current).is_empty() {
+                    return;
+                }
+                view.commit_search(cx);
+            });
         }));
     }
 
@@ -1780,6 +1872,7 @@ impl AppView {
             self.search_error = Some(format!(
                 "The search does not understand {term}; see Syntax for the filters."
             ));
+            self.search_pending = false;
             cx.notify();
             return;
         }
@@ -1789,14 +1882,32 @@ impl AppView {
             self.search_history.insert(0, text.clone());
             self.search_history.truncate(SEARCH_HISTORY);
         }
-        self.search_query = text;
-        self.search_pending = true;
-        self.history_open = false;
-        if self.list_only.is_some() {
+        let previous_query = std::mem::replace(&mut self.search_query, text);
+        let previous_only = if self.list_only.is_some() {
+            let only = self.list_only;
             self.list_only = None;
             self.sync_view_commands(cx);
+            only
+        } else {
+            None
+        };
+        self.history_open = false;
+        match self.request_current_view(cx) {
+            Ok(()) => {
+                self.search_pending = true;
+                self.status = "Searching\u{2026}".into();
+            }
+            Err(error) => {
+                // Keep the previous complete result and committed query; the
+                // draft stays in the field so it can be corrected or retried.
+                self.search_query = previous_query;
+                self.list_only = previous_only;
+                self.search_pending = false;
+                self.search_error = Some(error.to_string());
+                self.report_session(error, cx);
+            }
         }
-        self.request_current_view(cx);
+        cx.notify();
     }
 
     fn clear_search(&mut self, cx: &mut Context<Self>) {
@@ -1805,7 +1916,7 @@ impl AppView {
         self.search_query.clear();
         self.search_error = None;
         self.search_pending = false;
-        self.request_current_view(cx);
+        self.refresh_view(cx);
     }
 
     fn set_within_scope(&mut self, within: bool, cx: &mut Context<Self>) {
@@ -1840,7 +1951,7 @@ impl AppView {
         self.settings
             .update(|settings| settings.threaded = !threaded);
         self.sync_view_commands(cx);
-        self.request_current_view(cx);
+        self.refresh_view(cx);
     }
 
     fn show_only(&mut self, list: OnlyList, cx: &mut Context<Self>) {
@@ -1861,7 +1972,7 @@ impl AppView {
             self.search.update(cx, |field, cx| field.set_text("", cx));
         }
         self.sync_view_commands(cx);
-        self.request_current_view(cx);
+        self.refresh_view(cx);
     }
 
     /// The messages the current selection names, for a mark or bookmark.
@@ -1907,7 +2018,7 @@ impl AppView {
             format!("Marked {} message(s).", sequences.len()).into()
         };
         if self.list_only == Some(OnlyList::Marks) {
-            self.request_current_view(cx);
+            self.refresh_view(cx);
         } else {
             self.update_status(cx);
         }
@@ -1945,7 +2056,7 @@ impl AppView {
             format!("Bookmarked {} message(s).", sequences.len()).into()
         };
         if self.list_only == Some(OnlyList::Bookmarks) {
-            self.request_current_view(cx);
+            self.refresh_view(cx);
         } else {
             self.update_status(cx);
         }
@@ -2236,7 +2347,7 @@ impl AppView {
         self.table.update(cx, |_, cx| cx.notify());
         self.status = "All session marks cleared.".into();
         if self.list_only == Some(OnlyList::Marks) {
-            self.request_current_view(cx);
+            self.refresh_view(cx);
         } else {
             self.update_status(cx);
         }
@@ -2466,7 +2577,7 @@ impl AppView {
                     SortDirection::Ascending => Direction::Ascending,
                     SortDirection::Descending => Direction::Descending,
                 };
-                self.request_current_view(cx);
+                self.refresh_view(cx);
             }
             TableEvent::RowsNeeded { revision, ranges } => {
                 if *revision != self.current_revision() {

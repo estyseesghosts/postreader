@@ -307,6 +307,15 @@ mod tests {
     }
 
     #[test]
+    fn a_link_text_and_its_target_are_kept_as_a_restrained_footnote() {
+        let raw = b"Subject: link\nContent-Type: text/html\n\n\
+            <p>Read <a href=\"https://example.test/contract\">the note</a>.</p>\n";
+        let body = body(raw);
+        assert!(body.text.contains("Read [the note][1]."));
+        assert!(body.text.contains("[1]: https://example.test/contract"));
+    }
+
+    #[test]
     fn a_malformed_message_is_reported_not_guessed() {
         let raw = b"not a message at all";
         let Some(message) = parse(raw) else {

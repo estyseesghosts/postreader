@@ -2,10 +2,13 @@
 //! source list.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::time::Duration;
 use std::time::Instant;
 
 use gpui::App;
+use gpui::Modifiers;
 use gpui::TestAppContext;
 use mbox_archive::ExportFormat;
 use mbox_archive::ExportOptions;
@@ -51,6 +54,18 @@ impl Fixture {
     fn settings(&self) -> Settings {
         Settings::load(self.dir.path().join("settings.json"))
     }
+}
+
+/// Several gpui test contexts in one process contend for the test platform and
+/// the archive worker lanes; running them at once makes timing assertions
+/// flaky. These window tests take turns; the archive tests still run in
+/// parallel in their own binaries.
+static WINDOW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn install_theme(app: &mut TestAppContext) {
@@ -104,8 +119,17 @@ fn wait_for_row(
     false
 }
 
+fn draw(cx: &mut gpui::VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+}
+
 #[test]
 fn opening_an_archive_shows_the_first_page_of_the_table() {
+    let _guard = serial();
     let fixture = Fixture::new(3);
     let mut app = TestAppContext::single();
     install_theme(&mut app);
@@ -153,6 +177,7 @@ fn opening_an_archive_shows_the_first_page_of_the_table() {
 
 #[test]
 fn selecting_a_row_loads_its_body_in_the_reader() {
+    let _guard = serial();
     let fixture = Fixture::new(3);
     let mut app = TestAppContext::single();
     install_theme(&mut app);
@@ -229,6 +254,7 @@ fn selecting_a_row_loads_its_body_in_the_reader() {
 
 #[test]
 fn searches_use_the_upstream_query_language_and_within_scope() {
+    let _guard = serial();
     let fixture = Fixture::new(3);
     let mut app = TestAppContext::single();
     install_theme(&mut app);
@@ -326,6 +352,7 @@ fn searches_use_the_upstream_query_language_and_within_scope() {
 
 #[test]
 fn marks_bookmarks_and_threading_are_window_state() {
+    let _guard = serial();
     let fixture = Fixture::new(3);
     let mut app = TestAppContext::single();
     install_theme(&mut app);
@@ -399,6 +426,7 @@ fn marks_bookmarks_and_threading_are_window_state() {
 
 #[test]
 fn exporting_through_the_window_writes_the_chosen_format() {
+    let _guard = serial();
     let fixture = Fixture::new(3);
     let mut app = TestAppContext::single();
     install_theme(&mut app);
@@ -463,6 +491,7 @@ fn exporting_through_the_window_writes_the_chosen_format() {
 
 #[test]
 fn a_missing_path_leaves_the_window_empty() {
+    let _guard = serial();
     let fixture = Fixture::new(0);
     let missing = fixture.dir.path().join("absent.mbox");
     let mut app = TestAppContext::single();
@@ -489,6 +518,7 @@ fn a_missing_path_leaves_the_window_empty() {
 
 #[test]
 fn archive_information_opens_with_saved_statistics_actions() {
+    let _guard = serial();
     let fixture = Fixture::new(2);
     let mut app = TestAppContext::single();
     install_theme(&mut app);
@@ -537,6 +567,7 @@ fn archive_information_opens_with_saved_statistics_actions() {
 
 #[test]
 fn merge_and_preferences_sheets_render() {
+    let _guard = serial();
     let fixture = Fixture::new(1);
     let mut app = TestAppContext::single();
     install_theme(&mut app);
@@ -581,4 +612,78 @@ fn merge_and_preferences_sheets_render() {
         "the preferences sheet"
     );
     assert!(cx.debug_bounds("pref-cache").is_some());
+}
+
+#[test]
+fn typing_a_query_and_pressing_return_runs_it() {
+    let _guard = serial();
+    let fixture = Fixture::new(3);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert!(wait_for_rows(&view, cx, 3), "the archive opened");
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.focus_search(window, cx));
+    });
+    draw(cx);
+    cx.simulate_input("subject:Message 1");
+    draw(cx);
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(silvestris::controls::text_field::Submit), cx);
+    });
+    let typed = cx.read(|cx| view.read(cx).search_text(cx));
+    assert_eq!(typed, "subject:Message 1", "the field received the typing");
+    assert!(wait_for_rows(&view, cx, 1), "Return submitted the field");
+    let committed = cx.read(|cx| view.read(cx).committed_query().to_string());
+    assert_eq!(committed, "subject:Message 1");
+
+    assert!(wait_for_row(&view, cx, "search-clear"), "the Clear button");
+    let clear = cx.debug_bounds("search-clear").expect("clear button");
+    cx.simulate_click(clear.center(), Modifiers::default());
+    assert!(
+        wait_for_rows(&view, cx, 3),
+        "Clear restored the baseline scope"
+    );
+}
+
+#[test]
+fn the_search_button_runs_after_the_field_loses_focus() {
+    let _guard = serial();
+    let fixture = Fixture::new(3);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert!(wait_for_rows(&view, cx, 3), "the archive opened");
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.focus_search(window, cx));
+    });
+    draw(cx);
+    cx.simulate_input("subject:Message 1");
+    draw(cx);
+    cx.update(|window, cx| window.blur(cx));
+    draw(cx);
+    let run = cx.debug_bounds("search-run").expect("Search button");
+    cx.simulate_click(run.center(), Modifiers::default());
+    assert!(
+        wait_for_rows(&view, cx, 1),
+        "the button works without field focus"
+    );
 }

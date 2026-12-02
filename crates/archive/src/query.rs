@@ -10,11 +10,14 @@ use std::time::Duration;
 use std::time::Instant;
 
 use mboxshell::model::mail::MailEntry;
-use mboxshell::search::fulltext;
 use mboxshell::search::metadata;
 use mboxshell::search::needs_body_scan;
 use mboxshell::search::query::parse_query;
+use mboxshell::search::query::SearchField;
+use mboxshell::search::query::SearchOperator;
 use mboxshell::search::query::SearchQuery;
+use mboxshell::search::query::SearchTerm;
+use mboxshell::search::query::TermGroup;
 use mboxshell::store::reader::MboxStore;
 use redb::Database;
 use redb::ReadableDatabase;
@@ -526,8 +529,13 @@ fn scan_matches(
                                 "the mailbox could not be opened for full-text search".to_string(),
                             ));
                         };
-                        match fulltext::entry_matches_body(store, entry, parsed) {
-                            Ok(result) => result,
+                        match readable_body_match(store, entry, parsed) {
+                            Ok(outcome) => {
+                                if outcome.partial {
+                                    truncated = true;
+                                }
+                                outcome.matched
+                            }
                             Err(error) => {
                                 tracing::warn!(
                                     sequence = entry.sequence,
@@ -561,6 +569,145 @@ fn scan_matches(
     }
     transaction.commit()?;
     Ok((matched, truncated))
+}
+
+/// One message's verdict from the readable-body pass.
+struct BodyMatch {
+    /// Whether every deferred group holds.
+    matched: bool,
+    /// Whether unreadable or truncated content means a negative is not final.
+    partial: bool,
+}
+
+/// Evaluate the groups that need a body against the same readable text the
+/// reader shows.
+///
+/// The search grammar and boolean precedence stay the upstream fork's: groups
+/// are AND-ed, terms inside a group are OR-ed, and negation belongs to its
+/// term. Only the body source differs, so an HTML-only message is searched as
+/// readable prose instead of mail-parser's bare tag stripper. A message that
+/// cannot be decoded, or whose readable text was cut, is marked partial; a
+/// partial message may prove a positive but never a complete negative.
+fn readable_body_match(
+    store: &mut MboxStore,
+    entry: &MailEntry,
+    query: &SearchQuery,
+) -> Result<BodyMatch> {
+    let groups: Vec<&TermGroup> = query
+        .groups
+        .iter()
+        .filter(|group| group.needs_body())
+        .collect();
+    if groups.is_empty() {
+        return Ok(BodyMatch {
+            matched: true,
+            partial: false,
+        });
+    }
+    let raw = store.get_raw_message(entry)?;
+    let Some(message) = crate::body::parse(&raw) else {
+        return Ok(BodyMatch {
+            matched: false,
+            partial: true,
+        });
+    };
+    let readable = crate::body::readable_body(&message, SEARCH_TEXT_BUDGET);
+    if matches!(
+        readable.source,
+        crate::body::BodySource::TooLarge | crate::body::BodySource::Unavailable
+    ) {
+        return Ok(BodyMatch {
+            matched: false,
+            partial: true,
+        });
+    }
+    let text = readable.text.to_lowercase();
+    let needs_names = groups.iter().any(|group| {
+        group
+            .terms
+            .iter()
+            .any(|term| term.field == SearchField::Filename)
+    });
+    let names = if needs_names {
+        crate::body::attachment_filenames(&message)
+    } else {
+        Vec::new()
+    };
+    let matched = groups.iter().all(|group| {
+        group
+            .terms
+            .iter()
+            .any(|term| term_matches(entry, term, &text, &names))
+    });
+    Ok(BodyMatch {
+        matched,
+        partial: readable.truncated,
+    })
+}
+
+/// One term against metadata, readable body text and attachment names.
+fn term_matches(entry: &MailEntry, term: &SearchTerm, text: &str, names: &[String]) -> bool {
+    let raw = match term.field {
+        SearchField::All => {
+            metadata_matches(entry, &term.operator) || operation_matches(text, &term.operator)
+        }
+        SearchField::Body => operation_matches(text, &term.operator),
+        SearchField::Filename => names.iter().any(|name| match &term.operator {
+            SearchOperator::Contains(needle) | SearchOperator::Exact(needle) => {
+                name.to_lowercase().contains(needle)
+            }
+        }),
+        SearchField::From => {
+            operation_matches(&entry.from.address, &term.operator)
+                || operation_matches(&entry.from.display_name, &term.operator)
+        }
+        SearchField::To => entry.to.iter().any(|address| {
+            operation_matches(&address.address, &term.operator)
+                || operation_matches(&address.display_name, &term.operator)
+        }),
+        SearchField::Cc => entry.cc.iter().any(|address| {
+            operation_matches(&address.address, &term.operator)
+                || operation_matches(&address.display_name, &term.operator)
+        }),
+        SearchField::Subject => operation_matches(&entry.subject, &term.operator),
+        SearchField::Label => entry
+            .labels
+            .iter()
+            .any(|label| operation_matches(label, &term.operator)),
+        SearchField::MessageId => operation_matches(&entry.message_id, &term.operator),
+    };
+    if term.negated {
+        !raw
+    } else {
+        raw
+    }
+}
+
+fn metadata_matches(entry: &MailEntry, operator: &SearchOperator) -> bool {
+    operation_matches(&entry.subject, operator)
+        || operation_matches(&entry.from.address, operator)
+        || operation_matches(&entry.from.display_name, operator)
+        || entry.to.iter().any(|address| {
+            operation_matches(&address.address, operator)
+                || operation_matches(&address.display_name, operator)
+        })
+}
+
+fn operation_matches(haystack: &str, operator: &SearchOperator) -> bool {
+    let needle = match operator {
+        SearchOperator::Contains(needle) | SearchOperator::Exact(needle) => needle,
+    };
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        haystack.to_lowercase().contains(needle)
+    }
 }
 
 /// Iterate a multimap in key order, visiting every sequence.

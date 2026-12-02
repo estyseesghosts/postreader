@@ -207,6 +207,101 @@ fn opening_paging_previewing_and_closing_work_end_to_end() {
 }
 
 #[test]
+fn rapidly_replacing_a_search_keeps_only_the_newest_view() {
+    let fixture = Fixture::new();
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+    let generation = open_ready(&fixture, &service, &mut state);
+
+    let first = service.handle().tag(generation);
+    assert_eq!(
+        service.handle().build_view(
+            first,
+            ViewSpec {
+                query: "body:\"Body number 1\"".into(),
+                ..ViewSpec::default()
+            }
+        ),
+        Submit::Accepted
+    );
+    state.begin_view(first);
+    let second = service.handle().tag(generation);
+    assert_eq!(
+        service.handle().build_view(
+            second,
+            ViewSpec {
+                query: "body:\"Body number 2\"".into(),
+                ..ViewSpec::default()
+            }
+        ),
+        Submit::Accepted
+    );
+    state.begin_view(second);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut newest = None;
+    while Instant::now() < deadline {
+        if let Some(event) = service.recv_timeout(Duration::from_millis(100)) {
+            if let ServiceEvent::ViewBuilt { tag, .. } = &event {
+                if *tag == first {
+                    assert!(
+                        !state.accepts(&event),
+                        "a superseded build must not be applied"
+                    );
+                }
+                if *tag == second {
+                    assert!(state.accepts(&event));
+                    newest = Some(event);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(ServiceEvent::ViewBuilt { view, .. }) = newest else {
+        panic!("the newest search was not published");
+    };
+    assert_eq!(view.total, 1);
+    assert!(state.accepts(&ServiceEvent::ViewBuilt {
+        tag: second,
+        view: view.clone(),
+    }));
+    assert_eq!(
+        view.spec.query, "body:\"Body number 2\"",
+        "the newest request owns the published view"
+    );
+    service.shutdown();
+}
+
+#[test]
+fn a_view_failure_is_tagged_as_a_view_failure() {
+    let fixture = Fixture::new();
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+    let generation = open_ready(&fixture, &service, &mut state);
+    let tag = service.handle().tag(generation);
+    assert_eq!(
+        service.handle().build_view(
+            tag,
+            ViewSpec {
+                query: "after:2024-13-45".into(),
+                ..ViewSpec::default()
+            }
+        ),
+        Submit::Accepted
+    );
+    state.begin_view(tag);
+    let event = wait(
+        &service,
+        |event| matches!(event, ServiceEvent::ViewFailed { tag: current, .. } if *current == tag),
+    );
+    assert!(
+        state.accepts(&event),
+        "the matching view failure ends this search"
+    );
+    service.shutdown();
+}
+
+#[test]
 fn an_export_runs_on_the_background_lane_and_reports_its_scope() {
     let fixture = Fixture::new();
     let service = ArchiveService::start().expect("service");

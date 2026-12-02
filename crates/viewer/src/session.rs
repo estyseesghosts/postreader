@@ -74,6 +74,8 @@ pub enum SessionUpdate {
     Closed,
     /// A view was built.
     ViewBuilt(ViewInfo),
+    /// The current search or sort failed; the previous view stays.
+    ViewFailed(String),
     /// The archive's labels and their counts.
     Labels(Vec<(String, u64)>),
     /// A page of the current view.
@@ -144,6 +146,7 @@ impl SessionUpdate {
             Self::OpenFailed(message) => format!("The archive could not be opened: {message}"),
             Self::Closed => "Archive closed".into(),
             Self::ViewBuilt(view) => format!("{} messages", view.total),
+            Self::ViewFailed(message) => format!("The search failed: {message}"),
             Self::Labels(labels) => format!("{} labels", labels.len()),
             Self::Page { total, .. } => format!("{total} messages"),
             Self::Preview { .. } => "Message ready".into(),
@@ -357,7 +360,9 @@ impl ArchiveSession {
     pub fn request_view(&mut self, spec: ViewSpec) -> Result<(), SessionError> {
         let generation = self.generation().ok_or(SessionError::NoArchive)?;
         let tag = self.service.handle().tag(generation);
-        Self::accepted(self.service.handle().build_view(tag, spec))
+        Self::accepted(self.service.handle().build_view(tag, spec))?;
+        self.state.begin_view(tag);
+        Ok(())
     }
 
     /// Ask for the archive's labels and their counts.
@@ -500,6 +505,10 @@ impl ArchiveSession {
                     self.progress = None;
                     self.view = Some(view.clone());
                     updates.push(SessionUpdate::ViewBuilt(view));
+                }
+                ServiceEvent::ViewFailed { error, .. } if accepted => {
+                    self.progress = None;
+                    updates.push(SessionUpdate::ViewFailed(error.to_string()));
                 }
                 ServiceEvent::Labels { labels, .. } if accepted => {
                     updates.push(SessionUpdate::Labels(labels));
