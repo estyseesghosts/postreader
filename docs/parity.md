@@ -25,8 +25,8 @@ semantics come from the upstream backend, not from an approximation.
 | layouts horizontal/vertical/list-only | `app.rs` layouts | View menu and persisted preference | done |
 | label sidebar | `app.rs` labels | source list with index counts | done |
 | sort by date/from/subject/size | `app.rs` sort fields | column headers and View → Sort | done |
-| threads | `tui/threading.rs` | Threaded View toggle | pending |
-| marked messages | `app.rs` marked set | Mark/Unmark, View Marks, Export Marked | pending |
+| threads | `tui/threading.rs` | Threaded View toggle, depth and count in the subject cell | partial |
+| marked messages | `app.rs` marked set | Mark/Unmark, View Marks, Clear Marks, Export Marked | partial |
 | full headers | `tui/widgets/mail_view.rs` | reader Full Headers mode | done |
 | raw source | `mail_view.rs` | reader Raw Source mode, paged | done |
 | in-body search | `mail_view.rs` | reader Find Next/Previous with match count | done |

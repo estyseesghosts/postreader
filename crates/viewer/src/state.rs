@@ -139,5 +139,6 @@ pub fn view_spec(archive: &OpenArchive) -> ViewSpec {
         direction: archive.direction,
         threaded: archive.threaded,
         within: None,
+        only: None,
     }
 }

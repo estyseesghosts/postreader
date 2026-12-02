@@ -79,7 +79,10 @@ pub fn build_view(
     let view_id = allocate_view_id(database)?;
 
     let outcome = (|| -> Result<(u64, bool)> {
-        let filtered = !parsed.is_empty() || spec.label.is_some() || spec.within.is_some();
+        let filtered = !parsed.is_empty()
+            || spec.label.is_some()
+            || spec.within.is_some()
+            || spec.only.is_some();
         let (matched, mut truncated) = if filtered {
             scan_matches(database, source, spec, &parsed, progress, cancel)?
         } else {
@@ -395,6 +398,42 @@ fn build_threaded(
 }
 
 /// Scan the archive and record the matching sequences in `SELECTED`.
+/// Populate the selection table from an explicit identity set.
+///
+/// Rows that no longer exist in the index are skipped, so a bookmark from an
+/// older archive revision cannot fail the view.
+fn scan_selected(
+    database: &Database,
+    only: &[u64],
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<(u64, bool)> {
+    let transaction = database.begin_write()?;
+    let mut matched = 0u64;
+    {
+        let entries = transaction.open_table(schema::ENTRIES)?;
+        let mut selected = transaction.open_table(schema::SELECTED)?;
+        selected.retain(|_, ()| false)?;
+        for sequence in only {
+            if cancel.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+            if entries.get(*sequence)?.is_some() {
+                selected.insert(*sequence, ())?;
+                matched += 1;
+            }
+        }
+    }
+    transaction.commit()?;
+    progress.report(Progress::determinate(
+        JobKind::Searching,
+        matched,
+        matched,
+        matched,
+    ));
+    Ok((matched, false))
+}
+
 fn scan_matches(
     database: &Database,
     source: &Path,
@@ -403,6 +442,9 @@ fn scan_matches(
     progress: &mut dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<(u64, bool)> {
+    if let Some(only) = &spec.only {
+        return scan_selected(database, only, progress, cancel);
+    }
     let transaction = database.begin_write()?;
     let mut matched = 0u64;
     let mut truncated = false;

@@ -327,6 +327,55 @@ fn attachments_are_written_through_the_service() {
 }
 
 #[test]
+fn an_explicit_identity_view_pages_through_the_service() {
+    let fixture = Fixture::new();
+    let service = ArchiveService::start().expect("service");
+    let mut state = SessionState::new();
+    let generation = open_ready(&fixture, &service, &mut state);
+
+    let tag = service.handle().tag(generation);
+    assert_eq!(
+        service.handle().build_view(
+            tag,
+            ViewSpec {
+                only: Some(vec![1, 3]),
+                ..ViewSpec::default()
+            },
+        ),
+        Submit::Accepted
+    );
+    let view = match wait(
+        &service,
+        |event| matches!(event, ServiceEvent::ViewBuilt { tag: current, .. } if *current == tag),
+    ) {
+        ServiceEvent::ViewBuilt { view, .. } => view,
+        other => panic!("unexpected event {other:?}"),
+    };
+    assert_eq!(view.total, 2);
+    state.set_view(Some(view.id));
+
+    let page_tag = service.handle().tag(generation);
+    assert_eq!(
+        service.handle().page(page_tag, view.id, 0, 10),
+        Submit::Accepted
+    );
+    let page = wait(
+        &service,
+        |event| matches!(event, ServiceEvent::Page { tag: current, .. } if *current == page_tag),
+    );
+    assert!(state.accepts(&page));
+    match page {
+        ServiceEvent::Page { rows, .. } => {
+            let mut sequences: Vec<u64> = rows.iter().map(|row| row.sequence).collect();
+            sequences.sort_unstable();
+            assert_eq!(sequences, vec![1, 3]);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    service.shutdown();
+}
+
+#[test]
 fn statistics_are_computed_off_the_ui_thread() {
     let fixture = Fixture::new();
     let service = ArchiveService::start().expect("service");

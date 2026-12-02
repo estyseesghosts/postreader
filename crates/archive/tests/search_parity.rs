@@ -167,6 +167,24 @@ fn unsorted_spec(query: &str) -> ViewSpec {
 }
 
 #[test]
+fn an_explicit_identity_set_selects_exactly_those_messages() {
+    let fixture = Fixture::new();
+    let sequences = fixture.paged_sequences(&ViewSpec {
+        only: Some(vec![0, 3, 4]),
+        ..ViewSpec::default()
+    });
+    assert_eq!(sequences, vec![0, 3, 4]);
+
+    // A stale bookmark for a sequence the index no longer has is skipped
+    // rather than failing the whole view.
+    let sequences = fixture.paged_sequences(&ViewSpec {
+        only: Some(vec![999, 1]),
+        ..ViewSpec::default()
+    });
+    assert_eq!(sequences, vec![1]);
+}
+
+#[test]
 fn paged_search_matches_upstream_for_every_query_shape() {
     let fixture = Fixture::new();
     let queries = [

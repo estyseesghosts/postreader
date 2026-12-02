@@ -121,6 +121,12 @@ pub struct ViewSpec {
     /// When set, only messages present in this parent view are considered.
     /// This is the frozen "search within results" scope.
     pub within: Option<u64>,
+    /// When set, exactly these messages, in any order the sort chooses.
+    ///
+    /// This is how a marks or bookmarks view is built: the window holds the
+    /// small identity set, and the archive orders and pages it like any other
+    /// result. A query and a label are ignored when this is set.
+    pub only: Option<Vec<u64>>,
 }
 
 impl Default for ViewSpec {
@@ -132,6 +138,7 @@ impl Default for ViewSpec {
             direction: Direction::Descending,
             threaded: false,
             within: None,
+            only: None,
         }
     }
 }
@@ -141,7 +148,11 @@ impl ViewSpec {
     pub fn kind(&self) -> ViewKind {
         if self.threaded {
             ViewKind::Threads
-        } else if self.query.trim().is_empty() && self.label.is_none() && self.within.is_none() {
+        } else if self.query.trim().is_empty()
+            && self.label.is_none()
+            && self.within.is_none()
+            && self.only.is_none()
+        {
             ViewKind::All
         } else {
             ViewKind::Search

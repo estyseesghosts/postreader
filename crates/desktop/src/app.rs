@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -116,6 +117,18 @@ pub mod ids {
     pub const CANCEL: &str = "job.cancel";
     /// Show or hide the source list.
     pub const SIDEBAR: &str = "view.sidebar";
+    /// Group messages into conversation threads.
+    pub const THREADED: &str = "view.threaded";
+    /// Show only marked messages.
+    pub const MARKS: &str = "view.marks";
+    /// Show only bookmarked messages.
+    pub const BOOKMARKS: &str = "view.bookmarks";
+    /// Mark or unmark the selected messages.
+    pub const MARK: &str = "message.mark";
+    /// Bookmark or unbookmark the selected messages.
+    pub const BOOKMARK: &str = "message.bookmark";
+    /// Clear every session mark.
+    pub const CLEAR_MARKS: &str = "message.clear-marks";
     /// List above the reader.
     pub const LAYOUT_HORIZONTAL: &str = "view.layout-horizontal";
     /// List beside the reader.
@@ -144,6 +157,15 @@ impl Scope {
             Self::Label(label) => format!("label:{label}"),
         }
     }
+}
+
+/// A small identity-set view the window keeps in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnlyList {
+    /// Messages the user marked for this session.
+    Marks,
+    /// Messages bookmarked for this archive in the settings document.
+    Bookmarks,
 }
 
 /// Ordinal to message-sequence keys, bounded to the rows the table keeps.
@@ -281,6 +303,9 @@ pub struct AppView {
     rows: Entity<PagedRows<Row>>,
     table: Entity<TableView<Row>>,
     reader: Entity<ReaderView>,
+    marks: Rc<RefCell<BTreeSet<u64>>>,
+    bookmarks: Rc<RefCell<BTreeSet<u64>>>,
+    list_only: Option<OnlyList>,
     keys: Rc<RefCell<RowKeys>>,
     labels: Vec<(String, u64)>,
     scope: Scope,
@@ -326,6 +351,10 @@ impl AppView {
             .file_items(vec![MenuEntry::Command(CommandId::new(ids::REOPEN))])
             .view(vec![
                 MenuEntry::Command(CommandId::new(ids::SIDEBAR)),
+                MenuEntry::Command(CommandId::new(ids::THREADED)),
+                MenuEntry::Separator,
+                MenuEntry::Command(CommandId::new(ids::MARKS)),
+                MenuEntry::Command(CommandId::new(ids::BOOKMARKS)),
                 MenuEntry::Separator,
                 MenuEntry::Command(CommandId::new(ids::LAYOUT_HORIZONTAL)),
                 MenuEntry::Command(CommandId::new(ids::LAYOUT_VERTICAL)),
@@ -339,11 +368,14 @@ impl AppView {
         let keys = Rc::new(RefCell::new(RowKeys::default()));
         let key_source = keys.clone();
         let rows = cx.new(|_| PagedRows::new(move |index| key_source.borrow().key(index)));
+        let marks: Rc<RefCell<BTreeSet<u64>>> = Rc::new(RefCell::new(BTreeSet::new()));
+        let bookmarks: Rc<RefCell<BTreeSet<u64>>> = Rc::new(RefCell::new(BTreeSet::new()));
         let table = {
             let rows = rows.clone();
+            let columns = message_columns(&marks, &bookmarks);
             let store: Rc<dyn ColumnStore> = Rc::new(MemoryColumns::default());
             cx.new(|cx| {
-                let mut table = TableView::paged(rows, message_columns(), cx);
+                let mut table = TableView::paged(rows, columns, cx);
                 table.set_autosave(store, "messages.list", cx);
                 table.set_fill_width(true, cx);
                 table.set_grid(GridLines::None, cx);
@@ -404,6 +436,9 @@ impl AppView {
             rows,
             table,
             reader,
+            marks,
+            bookmarks,
+            list_only: None,
             keys,
             labels: Vec::new(),
             scope: Scope::All,
@@ -493,6 +528,13 @@ impl AppView {
         let list = cx.listener(|view, _: &CommandId, _, cx| view.set_layout(LayoutMode::List, cx));
         let help = cx.listener(|view, _: &CommandId, window, cx| view.show_help(window, cx));
         let find = cx.listener(|view, _: &CommandId, window, cx| view.focus_search(window, cx));
+        let threaded = cx.listener(|view, _: &CommandId, _, cx| view.toggle_threaded(cx));
+        let marks = cx.listener(|view, _: &CommandId, _, cx| view.show_only(OnlyList::Marks, cx));
+        let bookmarks =
+            cx.listener(|view, _: &CommandId, _, cx| view.show_only(OnlyList::Bookmarks, cx));
+        let mark = cx.listener(|view, _: &CommandId, _, cx| view.toggle_mark(cx));
+        let bookmark = cx.listener(|view, _: &CommandId, _, cx| view.toggle_bookmark(cx));
+        let clear_marks = cx.listener(|view, _: &CommandId, _, cx| view.clear_marks(cx));
         self.commands.update(cx, |registry, cx| {
             Self::add_command(
                 registry,
@@ -563,6 +605,43 @@ impl AppView {
                 registry,
                 CommandDescriptor::action(menu_ids::FIND, "Find").shortcut("secondary-f"),
                 find,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::toggle(ids::THREADED, "Threaded View", false)
+                    .shortcut("secondary-t"),
+                threaded,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::toggle(ids::MARKS, "Marks", false),
+                marks,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::toggle(ids::BOOKMARKS, "Bookmarks", false),
+                bookmarks,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::MARK, "Mark"),
+                mark,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::BOOKMARK, "Bookmark"),
+                bookmark,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::CLEAR_MARKS, "Clear Marks"),
+                clear_marks,
                 cx,
             );
         });
@@ -648,6 +727,45 @@ impl AppView {
         self.search_error.as_deref()
     }
 
+    /// The number of messages marked in this session.
+    #[must_use]
+    pub fn mark_count(&self) -> usize {
+        self.marks.borrow().len()
+    }
+
+    /// The number of locally bookmarked messages.
+    #[must_use]
+    pub fn bookmark_count(&self) -> usize {
+        self.bookmarks.borrow().len()
+    }
+
+    /// Whether the list is currently grouped into threads.
+    #[must_use]
+    pub fn is_threaded(&self) -> bool {
+        self.settings.value().threaded
+    }
+
+    /// Group or ungroup the list, keeping the query and scope.
+    pub fn set_threaded(&mut self, threaded: bool, cx: &mut Context<Self>) {
+        if self.settings.value().threaded == threaded {
+            return;
+        }
+        self.settings
+            .update(|settings| settings.threaded = threaded);
+        self.sync_view_commands(cx);
+        self.request_current_view(cx);
+    }
+
+    /// Show the session marks list, or return to the previous scope.
+    pub fn view_marks(&mut self, cx: &mut Context<Self>) {
+        self.show_only(OnlyList::Marks, cx);
+    }
+
+    /// Show the bookmark list, or return to the previous scope.
+    pub fn view_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.show_only(OnlyList::Bookmarks, cx);
+    }
+
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.read(cx).focus_handle(cx).focus(window, cx);
     }
@@ -679,6 +797,10 @@ impl AppView {
                 self.scope = Scope::All;
                 self.reader.update(cx, |reader, cx| reader.clear(cx));
                 self.reset_search(cx);
+                self.marks.borrow_mut().clear();
+                let bookmarks = self.settings.bookmarks(&info.source);
+                *self.bookmarks.borrow_mut() = bookmarks;
+                self.list_only = None;
                 self.view_total = info.message_count;
                 self.sort = SortKey::Date;
                 self.direction = Direction::Descending;
@@ -694,9 +816,8 @@ impl AppView {
                 self.sync_recent(cx);
                 self.rebuild_sources(cx);
                 self.status = format!("Opening {}\u{2026}", display_name(&info.source)).into();
-                if let Err(error) = self.session.request_default_view() {
-                    self.report_session(error, cx);
-                }
+                self.request_current_view(cx);
+                self.sync_view_commands(cx);
                 if let Err(error) = self.session.request_labels() {
                     self.report_session(error, cx);
                 }
@@ -714,6 +835,9 @@ impl AppView {
                 self.scope = Scope::All;
                 self.reader.update(cx, |reader, cx| reader.clear(cx));
                 self.reset_search(cx);
+                self.marks.borrow_mut().clear();
+                self.bookmarks.borrow_mut().clear();
+                self.list_only = None;
                 self.rows.update(cx, |rows, cx| {
                     rows.clear_selection();
                     rows.set_shape(0, 0);
@@ -1126,12 +1250,14 @@ impl AppView {
         } else {
             return;
         };
-        if next == self.scope {
+        if next == self.scope && self.list_only.is_none() {
             return;
         }
         self.scope = next;
+        self.list_only = None;
         self.within_active = false;
         self.within_view = None;
+        self.sync_view_commands(cx);
         self.request_current_view(cx);
     }
 
@@ -1149,13 +1275,23 @@ impl AppView {
         if self.within_active {
             self.within_view = within;
         }
+        let only = match self.list_only {
+            Some(OnlyList::Marks) => Some(self.marks.borrow().iter().copied().collect()),
+            Some(OnlyList::Bookmarks) => Some(self.bookmarks.borrow().iter().copied().collect()),
+            None => None,
+        };
         let spec = ViewSpec {
-            query: self.search_query.clone(),
-            label,
+            query: if only.is_some() {
+                String::new()
+            } else {
+                self.search_query.clone()
+            },
+            label: if only.is_some() { None } else { label },
             sort: self.sort,
             direction: self.direction,
-            threaded: false,
-            within,
+            threaded: self.settings.value().threaded,
+            within: if only.is_some() { None } else { within },
+            only,
         };
         self.lead = None;
         self.selected_count = 0;
@@ -1438,6 +1574,10 @@ impl AppView {
         self.search_query = text;
         self.search_pending = true;
         self.history_open = false;
+        if self.list_only.is_some() {
+            self.list_only = None;
+            self.sync_view_commands(cx);
+        }
         self.request_current_view(cx);
     }
 
@@ -1475,6 +1615,133 @@ impl AppView {
             .update(cx, |field, cx| field.set_text(query, cx));
         self.history_open = false;
         self.commit_search(cx);
+    }
+
+    fn toggle_threaded(&mut self, cx: &mut Context<Self>) {
+        let threaded = self.settings.value().threaded;
+        self.settings
+            .update(|settings| settings.threaded = !threaded);
+        self.sync_view_commands(cx);
+        self.request_current_view(cx);
+    }
+
+    fn show_only(&mut self, list: OnlyList, cx: &mut Context<Self>) {
+        let next = if self.list_only == Some(list) {
+            None
+        } else {
+            Some(list)
+        };
+        self.set_only_view(next, cx);
+    }
+
+    fn set_only_view(&mut self, list: Option<OnlyList>, cx: &mut Context<Self>) {
+        self.list_only = list;
+        if list.is_some() {
+            self.search_query.clear();
+            self.within_active = false;
+            self.within_view = None;
+            self.search.update(cx, |field, cx| field.set_text("", cx));
+        }
+        self.sync_view_commands(cx);
+        self.request_current_view(cx);
+    }
+
+    /// The messages the current selection names, for a mark or bookmark.
+    fn selected_sequences(&self, cx: &Context<Self>) -> Vec<u64> {
+        let mut sequences = Vec::new();
+        self.rows.read(cx).for_each_selected(|key| {
+            if let Some(sequence) = sequence_of(&key) {
+                sequences.push(sequence);
+            }
+        });
+        if sequences.is_empty() {
+            if let Some(sequence) = self.lead {
+                sequences.push(sequence);
+            }
+        }
+        sequences
+    }
+
+    pub fn toggle_mark(&mut self, cx: &mut Context<Self>) {
+        let sequences = self.selected_sequences(cx);
+        if sequences.is_empty() {
+            self.status = "Select a message first.".into();
+            cx.notify();
+            return;
+        }
+        let all_marked = sequences
+            .iter()
+            .all(|sequence| self.marks.borrow().contains(sequence));
+        {
+            let mut marks = self.marks.borrow_mut();
+            for sequence in &sequences {
+                if all_marked {
+                    marks.remove(sequence);
+                } else {
+                    marks.insert(*sequence);
+                }
+            }
+        }
+        self.table.update(cx, |_, cx| cx.notify());
+        self.status = if all_marked {
+            "Marks cleared for the selection.".into()
+        } else {
+            format!("Marked {} message(s).", sequences.len()).into()
+        };
+        if self.list_only == Some(OnlyList::Marks) {
+            self.request_current_view(cx);
+        } else {
+            self.update_status(cx);
+        }
+    }
+
+    pub fn toggle_bookmark(&mut self, cx: &mut Context<Self>) {
+        let sequences = self.selected_sequences(cx);
+        let Some(source) = self.session.archive().map(|archive| archive.source.clone()) else {
+            return;
+        };
+        if sequences.is_empty() {
+            self.status = "Select a message first.".into();
+            cx.notify();
+            return;
+        }
+        let all_booked = sequences
+            .iter()
+            .all(|sequence| self.bookmarks.borrow().contains(sequence));
+        {
+            let mut bookmarks = self.bookmarks.borrow_mut();
+            for sequence in &sequences {
+                if all_booked {
+                    bookmarks.remove(sequence);
+                } else {
+                    bookmarks.insert(*sequence);
+                }
+            }
+        }
+        let current = self.bookmarks.borrow().clone();
+        self.settings.set_bookmarks(&source, &current);
+        self.table.update(cx, |_, cx| cx.notify());
+        self.status = if all_booked {
+            "Bookmarks cleared for the selection.".into()
+        } else {
+            format!("Bookmarked {} message(s).", sequences.len()).into()
+        };
+        if self.list_only == Some(OnlyList::Bookmarks) {
+            self.request_current_view(cx);
+        } else {
+            self.update_status(cx);
+        }
+    }
+
+    fn clear_marks(&mut self, cx: &mut Context<Self>) {
+        self.marks.borrow_mut().clear();
+        self.table.update(cx, |_, cx| cx.notify());
+        self.status = "All session marks cleared.".into();
+        if self.list_only == Some(OnlyList::Marks) {
+            self.request_current_view(cx);
+        } else {
+            self.update_status(cx);
+        }
     }
 
     fn show_syntax_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1655,10 +1922,17 @@ impl AppView {
     fn sync_view_commands(&mut self, cx: &mut Context<Self>) {
         let sidebar = self.settings.value().sidebar.expanded;
         let layout = self.settings.value().layout;
+        let threaded = self.settings.value().threaded;
+        let marks = self.list_only == Some(OnlyList::Marks);
+        let bookmarks = self.list_only == Some(OnlyList::Bookmarks);
         self.commands.update(cx, |registry, cx| {
             for descriptor in [
                 CommandDescriptor::toggle(ids::SIDEBAR, "Show Sidebar", sidebar)
                     .shortcut("secondary-b"),
+                CommandDescriptor::toggle(ids::THREADED, "Threaded View", threaded)
+                    .shortcut("secondary-t"),
+                CommandDescriptor::toggle(ids::MARKS, "Marks", marks),
+                CommandDescriptor::toggle(ids::BOOKMARKS, "Bookmarks", bookmarks),
                 CommandDescriptor::radio(
                     ids::LAYOUT_HORIZONTAL,
                     "List Above Reader",
@@ -1807,6 +2081,31 @@ impl AppView {
         let open = Button::new("toolbar-open", "Open\u{2026}")
             .size(ControlSize::Small)
             .on_click(cx.listener(|view, _, window, cx| view.open_panel(window, cx)));
+        let threaded = Button::new(
+            "toolbar-threaded",
+            if self.settings.value().threaded {
+                "Threaded"
+            } else {
+                "Flat"
+            },
+        )
+        .size(ControlSize::Small)
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_threaded(cx)));
+        let marked = self
+            .lead
+            .is_some_and(|sequence| self.marks.borrow().contains(&sequence));
+        let mark = Button::new("toolbar-mark", if marked { "Unmark" } else { "Mark" })
+            .size(ControlSize::Small)
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_mark(cx)));
+        let booked = self
+            .lead
+            .is_some_and(|sequence| self.bookmarks.borrow().contains(&sequence));
+        let bookmark = Button::new(
+            "toolbar-bookmark",
+            if booked { "Unbookmark" } else { "Bookmark" },
+        )
+        .size(ControlSize::Small)
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_bookmark(cx)));
         let theme = cx.theme().clone();
         div()
             .flex()
@@ -1815,6 +2114,9 @@ impl AppView {
             .px(px(10.))
             .h(px(theme.metrics.toolbar_height))
             .child(open)
+            .child(threaded)
+            .child(mark)
+            .child(bookmark)
             .into_any_element()
     }
 
@@ -2035,19 +2337,50 @@ impl Render for AppView {
 }
 
 /// The default message columns.
-fn message_columns() -> Vec<TableColumn<Row>> {
+fn message_columns(
+    marks: &Rc<RefCell<BTreeSet<u64>>>,
+    bookmarks: &Rc<RefCell<BTreeSet<u64>>>,
+) -> Vec<TableColumn<Row>> {
+    let marked = marks.clone();
+    let booked = bookmarks.clone();
     vec![
         TableColumn::custom(
             "subject",
             "Subject",
-            |row: &Row, cell: &CellContext, _window, _cx| {
+            move |row: &Row, cell: &CellContext, _window, _cx| {
                 let mut line = div().flex().items_center().gap(px(6.));
+                if marked.borrow().contains(&row.sequence) {
+                    line = line.child(
+                        div()
+                            .flex_none()
+                            .text_color(silvestris::convert::hsla(cell.text))
+                            .child("*"),
+                    );
+                }
+                if booked.borrow().contains(&row.sequence) {
+                    line = line.child(
+                        div()
+                            .flex_none()
+                            .text_color(silvestris::convert::hsla(cell.text))
+                            .child("+"),
+                    );
+                }
                 if let Some(thread) = row.thread {
                     if thread.depth > 0 {
                         line = line.child(div().flex_none().w(px(f32::from(thread.depth) * 12.)));
                     }
                 }
                 line = line.child(icon_text("", format::subject_label(row)));
+                if let Some(thread) = row.thread {
+                    if thread.count > 1 {
+                        line = line.child(
+                            div()
+                                .flex_none()
+                                .text_color(silvestris::convert::hsla(cell.text))
+                                .child(format!("({})", thread.count)),
+                        );
+                    }
+                }
                 let label = format::attachment_label(row.has_attachments);
                 if !label.is_empty() {
                     line = line.child(

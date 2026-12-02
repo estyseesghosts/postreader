@@ -162,6 +162,7 @@ impl StoredView {
                 direction: self.direction,
                 threaded: self.threaded,
                 within: self.within,
+                only: None,
             },
             total: self.total,
             complete: self.complete,

@@ -286,6 +286,7 @@ impl ArchiveSession {
             direction: Direction::Descending,
             threaded: false,
             within: None,
+            only: None,
         })
     }
 

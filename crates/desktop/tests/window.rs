@@ -58,6 +58,48 @@ fn install_theme(app: &mut TestAppContext) {
     });
 }
 
+fn wait_for_rows(
+    view: &gpui::Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+    expected: u64,
+) -> bool {
+    let deadline = Instant::now() + DEADLINE;
+    while Instant::now() < deadline {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.drain_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        if cx.read(|cx| view.read(cx).message_count()) == expected {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn wait_for_row(
+    view: &gpui::Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+    id: &'static str,
+) -> bool {
+    let deadline = Instant::now() + DEADLINE;
+    while Instant::now() < deadline {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.drain_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        if cx.debug_bounds(id).is_some() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
 #[test]
 fn opening_an_archive_shows_the_first_page_of_the_table() {
     let fixture = Fixture::new(3);
@@ -276,6 +318,79 @@ fn searches_use_the_upstream_query_language_and_within_scope() {
     assert!(error.is_some(), "the invalid date is reported");
     let count = cx.read(|cx| view.read(cx).message_count());
     assert_eq!(count, 1, "the previous complete results stay");
+}
+
+#[test]
+fn marks_bookmarks_and_threading_are_window_state() {
+    let fixture = Fixture::new(3);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+
+    assert!(wait_for_rows(&view, cx, 3), "the archive opened");
+    assert!(
+        wait_for_row(&view, cx, "table-row-2"),
+        "the first page arrived"
+    );
+
+    // Mark the newest message and narrow the list to marks.
+    view.update(cx, |view, cx| {
+        view.select_row(0, cx);
+        view.toggle_mark(cx);
+    });
+    assert_eq!(cx.read(|cx| view.read(cx).mark_count()), 1);
+    view.update(cx, |view, cx| view.view_marks(cx));
+    assert!(wait_for_rows(&view, cx, 1), "the marks view holds one row");
+    assert!(
+        wait_for_row(&view, cx, "table-row-2"),
+        "the marks page arrived"
+    );
+
+    // Unmarking the row empties the marks view.
+    view.update(cx, |view, cx| {
+        view.select_row(0, cx);
+        view.toggle_mark(cx);
+    });
+    assert_eq!(cx.read(|cx| view.read(cx).mark_count()), 0);
+    assert!(wait_for_rows(&view, cx, 0), "the marks view is empty");
+
+    // Leave the marks view, bookmark the newest message and reopen it.
+    view.update(cx, |view, cx| view.view_marks(cx));
+    assert!(wait_for_rows(&view, cx, 3), "the marks view closed");
+    assert!(wait_for_row(&view, cx, "table-row-2"), "all rows are back");
+    view.update(cx, |view, cx| {
+        view.select_row(0, cx);
+        view.toggle_bookmark(cx);
+    });
+    assert_eq!(cx.read(|cx| view.read(cx).bookmark_count()), 1);
+    view.update(cx, |view, cx| view.view_bookmarks(cx));
+    assert!(
+        wait_for_rows(&view, cx, 1),
+        "the bookmarks view holds one row"
+    );
+
+    // Bookmarks are in the settings document, not the archive.
+    let reloaded = Settings::load(fixture.dir.path().join("settings.json"));
+    assert_eq!(reloaded.bookmarks(&fixture.source).len(), 1);
+
+    // Threading is a persisted list preference.
+    view.update(cx, |view, cx| view.view_bookmarks(cx));
+    assert!(wait_for_rows(&view, cx, 3), "the bookmarks view closed");
+    view.update(cx, |view, cx| view.set_threaded(true, cx));
+    assert!(cx.read(|cx| view.read(cx).is_threaded()));
+    assert!(wait_for_rows(&view, cx, 3), "threading keeps the row count");
+    view.update(cx, |view, cx| view.set_threaded(false, cx));
+    assert!(wait_for_rows(&view, cx, 3), "flat view restored");
 }
 
 #[test]

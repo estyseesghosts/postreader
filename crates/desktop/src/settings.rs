@@ -4,6 +4,8 @@
 //! configuration directory. The cache index lives under the cache directory,
 //! and neither is ever written next to a source archive.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -66,6 +68,12 @@ pub struct AppSettings {
     pub window: Option<[f32; 4]>,
     /// Recently opened archives, newest first.
     pub recent: Vec<String>,
+    /// Whether the list groups messages into conversation threads.
+    #[serde(default)]
+    pub threaded: bool,
+    /// Local bookmarks, keyed by the canonical source path.
+    #[serde(default)]
+    pub bookmarks: BTreeMap<String, Vec<u64>>,
 }
 
 impl Default for AppSettings {
@@ -80,6 +88,8 @@ impl Default for AppSettings {
             split: SplitState::with_dividers([("message-split", 380.0)]),
             window: None,
             recent: Vec::new(),
+            threaded: false,
+            bookmarks: BTreeMap::new(),
         }
     }
 }
@@ -169,6 +179,42 @@ impl Settings {
             .filter(|path| path.is_file())
             .collect()
     }
+
+    /// Local bookmarks for one source archive.
+    #[must_use]
+    pub fn bookmarks(&self, source: &Path) -> BTreeSet<u64> {
+        let key = canonical_key(source);
+        self.value
+            .bookmarks
+            .get(&key)
+            .map(|entries| entries.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Store the bookmarks of one source archive.
+    pub fn set_bookmarks(&mut self, source: &Path, marks: &BTreeSet<u64>) {
+        let key = canonical_key(source);
+        let entries: Vec<u64> = marks.iter().copied().collect();
+        self.update(|settings| {
+            if entries.is_empty() {
+                settings.bookmarks.remove(&key);
+            } else {
+                settings.bookmarks.insert(key.clone(), entries);
+            }
+        });
+    }
+}
+
+/// Bookmarks follow the file, not the path spelling, so a symlink and its
+/// target share one set. The source fingerprint is deliberately not part of
+/// the key: an appended message keeps the user's earlier bookmarks, and a
+/// removed sequence is simply skipped when the view is built.
+fn canonical_key(source: &Path) -> String {
+    source
+        .canonicalize()
+        .unwrap_or_else(|_| source.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// How many recent archives the menu keeps.
