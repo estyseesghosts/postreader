@@ -867,6 +867,9 @@ impl ReaderView {
         if preview.raw_truncated {
             warnings.push("The message is larger than the raw preview budget.");
         }
+        if let Some(error) = &preview.body_error {
+            warnings.push(error.as_str());
+        }
         if let Some(error) = &preview.decode_error {
             warnings.push(error.as_str());
         }

@@ -17,6 +17,8 @@ use mboxshell::parser::header::parse_date;
 use mboxshell::parser::mime;
 
 use crate::access::IndexRead;
+use crate::body;
+use crate::body::BodySource;
 use crate::error::ArchiveError;
 use crate::error::Result;
 use crate::identity::MessageId;
@@ -145,6 +147,10 @@ pub struct Preview {
     pub headers_truncated: bool,
     /// Plain text, or text derived from HTML when there is no plain part.
     pub body_text: Option<String>,
+    /// Which decoded part produced [`Preview::body_text`].
+    pub body_source: BodySource,
+    /// Why a body could not be presented, when it could not.
+    pub body_error: Option<String>,
     /// Whether the decoded text was cut to the budget.
     pub body_truncated: bool,
     /// Whether the message can be rendered as HTML: it carries an HTML part,
@@ -220,6 +226,20 @@ pub fn read_preview(
     let mut attachments = Vec::new();
     let mut decode_error = None;
 
+    let (body_source, body_error) = if let Some(message) = body::parse(&raw) {
+        let readable = body::readable_body(&message, options.text_budget);
+        body_truncated = readable.truncated;
+        if readable.source != BodySource::Empty && readable.source != BodySource::Unavailable {
+            body_text = Some(readable.text);
+        }
+        (readable.source, readable.error)
+    } else {
+        (
+            BodySource::Unavailable,
+            Some("The message could not be decoded for reading.".to_string()),
+        )
+    };
+
     match mime::parse_message_body(&raw) {
         Ok(body) => {
             html_present = body.html.is_some();
@@ -235,11 +255,6 @@ pub fn read_preview(
                     content_id: attachment.content_id.clone(),
                 })
                 .collect();
-            if let Some(text) = body.text {
-                let (text, cut) = truncate_text(text, options.text_budget);
-                body_truncated = cut;
-                body_text = Some(text);
-            }
         }
         Err(error) => {
             decode_error = Some(error.to_string());
@@ -265,6 +280,8 @@ pub fn read_preview(
         headers,
         headers_truncated,
         body_text,
+        body_source,
+        body_error,
         body_truncated,
         html_present,
         attachments,
@@ -320,7 +337,14 @@ pub fn read_raw_headers(index: &impl IndexRead, sequence: u64, limit: u32) -> Re
 
 /// Number of messages whose body cannot be decoded within the search budget.
 pub fn preview_is_partial(preview: &Preview) -> bool {
-    preview.raw_truncated || preview.body_truncated || preview.decode_error.is_some()
+    preview.raw_truncated
+        || preview.body_truncated
+        || preview.decode_error.is_some()
+        || preview.body_error.is_some()
+        || matches!(
+            preview.body_source,
+            BodySource::TooLarge | BodySource::Unavailable
+        )
 }
 
 fn check_range(source_len: u64, offset: u64, length: u64) -> Result<()> {
@@ -459,21 +483,6 @@ fn address_fields(fields: &[HeaderField]) -> AddressFields {
         bcc: addresses(fields, "bcc"),
         reply_to: addresses(fields, "reply-to"),
     }
-}
-
-/// Cut text to `budget` bytes on a character boundary.
-fn truncate_text(text: String, budget: u64) -> (String, bool) {
-    let Ok(budget) = usize::try_from(budget) else {
-        return (text, false);
-    };
-    if text.len() <= budget {
-        return (text, false);
-    }
-    let mut end = budget;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (text[..end].to_string(), true)
 }
 
 #[cfg(test)]

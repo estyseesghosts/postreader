@@ -184,3 +184,53 @@ fn broken_mime_falls_back_instead_of_failing_the_preview() {
     assert!(preview.decode_error.is_none());
     assert!(preview.text().is_empty());
 }
+
+#[test]
+fn a_refused_html_body_keeps_the_attachment_list_and_the_source() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("big-html.mbox");
+    let mut message = b"From a@example.com Mon, 01 Jan 2024 09:00:00 +0000\n\
+        From: A <a@example.com>\n\
+        Subject: Big HTML\n\
+        Content-Type: multipart/mixed; boundary=B\n\n\
+        --B\nContent-Type: text/html\n\n<p>"
+        .to_vec();
+    message.extend(std::iter::repeat_n(b'x', 40 * 1024));
+    message.extend_from_slice(
+        b"</p>\n--B\nContent-Type: application/pdf; name=a.pdf\n\
+          Content-Disposition: attachment; filename=a.pdf\n\nDATA\n--B--\n",
+    );
+    std::fs::write(&source, &message).expect("write");
+    let before = std::fs::read(&source).expect("read before");
+    let index = ArchiveIndex::open(
+        &source,
+        &dir.path().join("cache"),
+        ArchiveId::new(1),
+        IndexOptions::default(),
+        &mut NoProgress,
+        &CancelToken::new(),
+    )
+    .expect("index");
+    let preview = read_preview(
+        &index,
+        0,
+        ReadOptions {
+            text_budget: 16 * 1024,
+            ..ReadOptions::default()
+        },
+    )
+    .expect("preview");
+
+    assert_eq!(
+        preview.body_source,
+        mbox_archive::body::BodySource::TooLarge
+    );
+    assert!(preview.body_error.is_some());
+    assert_eq!(preview.attachments.len(), 1);
+    assert_eq!(preview.attachments[0].filename, "a.pdf");
+    assert_eq!(
+        std::fs::read(&source).expect("read after"),
+        before,
+        "a preview never changes the source"
+    );
+}
