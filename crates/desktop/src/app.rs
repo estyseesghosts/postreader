@@ -60,6 +60,7 @@ use silvestris::command::dispatch;
 use silvestris::command::CommandRegistry;
 use silvestris::command::CommandScope;
 use silvestris::controls::icon_text;
+use silvestris::controls::ActionMenu;
 use silvestris::controls::Button;
 use silvestris::controls::CellContext;
 use silvestris::controls::CheckState;
@@ -84,6 +85,7 @@ use silvestris::controls::TextFieldEvent;
 use silvestris::core::command::CommandDescriptor;
 use silvestris::core::command::CommandId;
 use silvestris::core::command::MenuEntry;
+use silvestris::core::command::MenuModel;
 use silvestris::core::layout::InspectorPreference;
 use silvestris::core::source_list::SourceNode;
 use silvestris::core::split::SplitDividerStyle;
@@ -100,7 +102,6 @@ use silvestris::sheet::Sheet;
 use silvestris::shell::Shell;
 use silvestris::split::SplitView;
 use silvestris::standard_menus::ids as menu_ids;
-use silvestris::standard_menus::MenuBar;
 use silvestris::standard_menus::StandardMenus;
 use silvestris::standard_windows::AppMetadata;
 use silvestris::ActiveTheme;
@@ -330,7 +331,7 @@ pub struct AppView {
     settings: Settings,
     commands: Entity<CommandRegistry>,
     menus: StandardMenus,
-    menu_bar: Entity<MenuBar>,
+    action_menu: MenuModel,
     sources: Entity<SourceList>,
     counts: Rc<RefCell<BTreeMap<String, usize>>>,
     rows: Entity<PagedRows<Row>>,
@@ -423,8 +424,6 @@ impl AppView {
                 MenuEntry::Command(CommandId::new(ids::LAYOUT_LIST)),
             ]);
         let commands = cx.new(|_| CommandRegistry::default());
-        let models = menus.models(commands.read(cx), cx);
-        let menu_bar = cx.new(|cx| MenuBar::new(models, commands.clone(), window, cx));
         let focus = cx.focus_handle();
         let window_handle = window.window_handle();
 
@@ -495,7 +494,10 @@ impl AppView {
             settings,
             commands,
             menus,
-            menu_bar,
+            action_menu: MenuModel {
+                label: "Action".into(),
+                entries: Vec::new(),
+            },
             sources,
             counts,
             rows,
@@ -2744,31 +2746,129 @@ impl AppView {
     }
 
     fn rebuild_menus(&mut self, cx: &mut Context<Self>) {
-        let mut models = self.menus.models(self.commands.read(cx), cx);
-        let recent = self.settings.recent();
+        let registry = self.commands.read(cx);
+        let has = |id: &str| registry.descriptors().get(&CommandId::new(id)).is_some();
+        let command = |id: &str| MenuEntry::Command(CommandId::new(id));
+        let mut entries: Vec<MenuEntry> = Vec::new();
+
+        if has(ids::OPEN) {
+            entries.push(command(ids::OPEN));
+        }
+        let recent: Vec<MenuEntry> = (0..self.settings.recent().len())
+            .map(|index| command(&format!("{}{index}", ids::RECENT)))
+            .collect();
         if !recent.is_empty() {
-            let entries: Vec<MenuEntry> = (0..recent.len())
-                .map(|index| MenuEntry::Command(CommandId::new(format!("{}{index}", ids::RECENT))))
-                .collect();
-            if let Some(file) = models.iter_mut().find(|menu| menu.label == "File") {
-                let position = file
-                    .entries
-                    .iter()
-                    .position(
-                        |entry| matches!(entry, MenuEntry::Command(id) if id.as_str() == ids::OPEN),
-                    )
-                    .map_or(0, |index| index + 1);
-                file.entries.insert(
-                    position,
-                    MenuEntry::Submenu {
-                        label: "Open Recent".into(),
-                        entries,
-                    },
-                );
+            entries.push(MenuEntry::Submenu {
+                label: "Open Recent".into(),
+                entries: recent,
+            });
+        }
+        if has(ids::CLOSE) {
+            entries.push(command(ids::CLOSE));
+        }
+        if has(ids::REOPEN) {
+            entries.push(command(ids::REOPEN));
+        }
+
+        let mut export = Vec::new();
+        for id in [
+            ids::EXPORT_SELECTED,
+            ids::EXPORT_MARKED,
+            ids::EXPORT_RESULTS,
+            ids::EXPORT_ALL,
+        ] {
+            if has(id) {
+                export.push(command(id));
             }
         }
-        let bar = self.menu_bar.clone();
-        bar.update(cx, |bar, cx| bar.set_models(models, cx));
+        if !export.is_empty() {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::Submenu {
+                label: "Export".into(),
+                entries: export,
+            });
+        }
+        if has(ids::EXTRACT_ATTACHMENTS) {
+            entries.push(command(ids::EXTRACT_ATTACHMENTS));
+        }
+        if has(ids::MERGE) {
+            entries.push(command(ids::MERGE));
+        }
+
+        entries.push(MenuEntry::Separator);
+        if has(ids::SIDEBAR) {
+            entries.push(command(ids::SIDEBAR));
+        }
+        if has(ids::THREADED) {
+            entries.push(command(ids::THREADED));
+        }
+        let layout: Vec<MenuEntry> = [
+            ids::LAYOUT_HORIZONTAL,
+            ids::LAYOUT_VERTICAL,
+            ids::LAYOUT_LIST,
+        ]
+        .iter()
+        .filter(|id| has(id))
+        .map(|id| command(id))
+        .collect();
+        if !layout.is_empty() {
+            entries.push(MenuEntry::Submenu {
+                label: "Layout".into(),
+                entries: layout,
+            });
+        }
+        if has(ids::MARKS) {
+            entries.push(command(ids::MARKS));
+        }
+        if has(ids::BOOKMARKS) {
+            entries.push(command(ids::BOOKMARKS));
+        }
+        if has(ids::MARK) {
+            entries.push(command(ids::MARK));
+        }
+        if has(ids::BOOKMARK) {
+            entries.push(command(ids::BOOKMARK));
+        }
+        if has(ids::CLEAR_MARKS) {
+            entries.push(command(ids::CLEAR_MARKS));
+        }
+
+        entries.push(MenuEntry::Separator);
+        for id in [ids::INFORMATION, ids::REBUILD, ids::CLEAR_CACHE] {
+            if has(id) {
+                entries.push(command(id));
+            }
+        }
+
+        entries.push(MenuEntry::Separator);
+        if has(menu_ids::FIND) {
+            entries.push(command(menu_ids::FIND));
+        }
+        if has(menu_ids::MINIMIZE) {
+            entries.push(command(menu_ids::MINIMIZE));
+        }
+        if has(menu_ids::ZOOM) {
+            entries.push(command(menu_ids::ZOOM));
+        }
+        if has(menu_ids::BRING_ALL_TO_FRONT) {
+            entries.push(command(menu_ids::BRING_ALL_TO_FRONT));
+        }
+
+        entries.push(MenuEntry::Separator);
+        if has(menu_ids::PREFERENCES) {
+            entries.push(command(menu_ids::PREFERENCES));
+        }
+        if has(menu_ids::ABOUT) {
+            entries.push(command(menu_ids::ABOUT));
+        }
+        if has(ids::HELP) {
+            entries.push(command(ids::HELP));
+        }
+
+        self.action_menu = MenuModel {
+            label: "Action".into(),
+            entries,
+        };
     }
 
     fn show_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2908,6 +3008,13 @@ impl AppView {
         .size(ControlSize::Small)
         .on_click(cx.listener(|view, _, _, cx| view.toggle_bookmark(cx)));
         let theme = cx.theme().clone();
+        let action = ActionMenu::new(
+            "toolbar-action",
+            "Action",
+            self.action_menu.clone(),
+            self.commands.clone(),
+        )
+        .size(ControlSize::Small);
         div()
             .flex()
             .items_center()
@@ -2918,6 +3025,8 @@ impl AppView {
             .child(threaded)
             .child(mark)
             .child(bookmark)
+            .child(div().flex_1())
+            .child(action)
             .into_any_element()
     }
 
@@ -3109,14 +3218,8 @@ impl Render for AppView {
         };
         let toolbar = self.toolbar(cx);
         let status = self.status_bar(cx);
-        let menu_bar = div()
-            .flex()
-            .flex_col()
-            .child(self.menu_bar.clone())
-            .into_any_element();
         let entity = cx.entity();
         let frame = WindowFrame::new(self.title())
-            .tab_bar(menu_bar)
             .toolbar(toolbar, cx.theme().metrics.toolbar_height)
             .bottom_bar(status)
             .on_close_requested(move |window, cx| {

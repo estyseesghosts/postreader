@@ -615,6 +615,43 @@ fn merge_and_preferences_sheets_render() {
 }
 
 #[test]
+fn the_action_menu_opens_without_an_archive() {
+    let _guard = serial();
+    let fixture = Fixture::new(0);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, None, cx)
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let button = cx
+        .debug_bounds("toolbar-action")
+        .expect("the action control is in the toolbar");
+    cx.simulate_click(button.center(), Modifiers::default());
+    draw(cx);
+    assert!(
+        cx.debug_bounds("menu-panel-0").is_some(),
+        "the action pop-down opened"
+    );
+    assert!(
+        cx.debug_bounds("table-row-0").is_none(),
+        "no menu strip replaces the window content"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("menu-panel-0").is_none(),
+        "Escape dismisses the action menu"
+    );
+    let _ = view;
+}
+
+#[test]
 fn typing_a_query_and_pressing_return_runs_it() {
     let _guard = serial();
     let fixture = Fixture::new(3);
