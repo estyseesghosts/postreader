@@ -53,12 +53,14 @@ impl Fixture {
     }
 
     /// Large enough that one body-scan batch takes long enough to queue
-    /// requests behind it and to report progress before it finishes.
+    /// requests behind it and to report progress before it finishes. The last
+    /// message is above the body-scan budget, so a scan that is cancelled here
+    /// is also a cancelled scan over an oversized archive.
     fn slow_scan() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("slow.mbox");
         let filler = "x".repeat(64 * 1024);
-        let mut data = String::with_capacity(300 * (filler.len() + 256));
+        let mut data = String::with_capacity(301 * (filler.len() + 256));
         for index in 0..300 {
             data.push_str(&format!(
                 "From sender{index}@example.com Mon, 01 Jan 2024 09:00:00 +0000\n\
@@ -74,6 +76,16 @@ impl Fixture {
             data.push_str(&filler);
             data.push_str("\n\n");
         }
+        data.push_str(
+            "From oversized@example.com Mon, 01 Jan 2024 09:01:00 +0000\n\
+             From: Oversized <oversized@example.com>\n\
+             Subject: Oversized\n\
+             Date: Mon, 01 Jan 2024 09:01:00 +0000\n\
+             Message-ID: <oversized@example.com>\n\
+             Content-Type: text/plain\n\n",
+        );
+        data.push_str(&"x".repeat(17 * 1024 * 1024));
+        data.push_str("\nneedle in the oversized message\n\n");
         std::fs::write(&source, data).expect("fixture");
         let cache = dir.path().join("cache");
         Self {
@@ -794,7 +806,7 @@ fn a_full_index_queue_reports_busy_and_publishes_only_the_last_accepted_view() {
         ServiceEvent::ViewBuilt { view, .. } => view,
         other => panic!("unexpected event {other:?}"),
     };
-    assert_eq!(baseline.total, 300);
+    assert_eq!(baseline.total, 301);
     state.set_view(Some(baseline.id));
 
     // Occupy the index lane with the slow scan, then fill its bounded queue.
@@ -866,7 +878,7 @@ fn a_full_index_queue_reports_busy_and_publishes_only_the_last_accepted_view() {
 }
 
 #[test]
-fn clearing_a_search_replaces_the_running_scan_with_the_previous_scope() {
+fn clearing_a_search_over_an_oversized_archive_cancels_the_scan() {
     let fixture = Fixture::slow_scan();
     let service = ArchiveService::start().expect("service");
     let mut state = SessionState::new();
@@ -920,7 +932,7 @@ fn clearing_a_search_replaces_the_running_scan_with_the_previous_scope() {
             if *tag == clear_tag {
                 assert!(state.accepts(&event));
                 if let ServiceEvent::ViewBuilt { view, .. } = &event {
-                    assert_eq!(view.total, 300);
+                    assert_eq!(view.total, 301);
                 }
                 cleared = true;
                 break;

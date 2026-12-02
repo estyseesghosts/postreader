@@ -48,10 +48,10 @@ Test binaries and what they cover:
   and a search, and source immutability across theme changes.
 
 The service tests now cover A-to-B-to-C replacement, a full queue that reports
-`Busy` without superseding the accepted view, clearing while a body scan runs,
-archive A-to-B-to-A with a stale B view rejected, an oversized body reported as
-incomplete rather than a silent negative, and reuse of an identical completed
-view.
+`Busy` without superseding the accepted view, clearing while a body scan runs
+over an archive that also contains an oversized message, archive A-to-B-to-A
+with a stale B view rejected, an oversized body reported as incomplete rather
+than a silent negative, and reuse of an identical completed view.
 
 `immutable.rs` computes the source SHA-256 before and after opening, six
 search routes (metadata, readable body, bare word, attachment filter), preview
