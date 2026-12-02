@@ -89,6 +89,10 @@ use silvestris::core::split::SplitState;
 use silvestris::file_panel::OpenPanel;
 use silvestris::file_panel::SavePanel;
 use silvestris::file_panel::StdFsProvider;
+use silvestris::modal::ModalScope;
+use silvestris::modal::ModalSession;
+use silvestris::sheet;
+use silvestris::sheet::Sheet;
 use silvestris::shell::Shell;
 use silvestris::split::SplitView;
 use silvestris::standard_menus::ids as menu_ids;
@@ -97,6 +101,8 @@ use silvestris::standard_menus::StandardMenus;
 use silvestris::standard_windows::AppMetadata;
 use silvestris::ActiveTheme;
 
+use crate::export::ExportDialog;
+use crate::export::ExportEvent;
 use crate::reader::ReaderEvent;
 use crate::reader::ReaderView;
 use crate::settings::LayoutMode;
@@ -117,6 +123,16 @@ pub mod ids {
     pub const CANCEL: &str = "job.cancel";
     /// Show or hide the source list.
     pub const SIDEBAR: &str = "view.sidebar";
+    /// Export the selected messages.
+    pub const EXPORT_SELECTED: &str = "file.export-selected";
+    /// Export the marked messages.
+    pub const EXPORT_MARKED: &str = "file.export-marked";
+    /// Export the current results.
+    pub const EXPORT_RESULTS: &str = "file.export-results";
+    /// Export the whole archive.
+    pub const EXPORT_ALL: &str = "file.export-all";
+    /// Extract every attachment in the current results.
+    pub const EXTRACT_ATTACHMENTS: &str = "tools.attachments";
     /// Group messages into conversation threads.
     pub const THREADED: &str = "view.threaded";
     /// Show only marked messages.
@@ -166,6 +182,15 @@ enum OnlyList {
     Marks,
     /// Messages bookmarked for this archive in the settings document.
     Bookmarks,
+}
+
+/// Which frozen scope an Export sheet was opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    Selected,
+    Marked,
+    Results,
+    All,
 }
 
 /// Ordinal to message-sequence keys, bounded to the rows the table keeps.
@@ -318,6 +343,7 @@ pub struct AppView {
     within_active: bool,
     within_view: Option<u64>,
     search_debounce: Option<Task<()>>,
+    export_subscription: Option<gpui::Subscription>,
     filters: FilterFields,
     filters_open: bool,
     filter_attachments: bool,
@@ -348,13 +374,26 @@ impl AppView {
             .copyright("An archive reader, not a mail client.");
         let menus = StandardMenus::new("mbox")
             .metadata(metadata)
-            .file_items(vec![MenuEntry::Command(CommandId::new(ids::REOPEN))])
+            .file_items(vec![
+                MenuEntry::Command(CommandId::new(ids::REOPEN)),
+                MenuEntry::Separator,
+                MenuEntry::Command(CommandId::new(ids::EXPORT_SELECTED)),
+                MenuEntry::Command(CommandId::new(ids::EXPORT_MARKED)),
+                MenuEntry::Command(CommandId::new(ids::EXPORT_RESULTS)),
+                MenuEntry::Command(CommandId::new(ids::EXPORT_ALL)),
+                MenuEntry::Separator,
+                MenuEntry::Command(CommandId::new(ids::EXTRACT_ATTACHMENTS)),
+            ])
             .view(vec![
                 MenuEntry::Command(CommandId::new(ids::SIDEBAR)),
                 MenuEntry::Command(CommandId::new(ids::THREADED)),
                 MenuEntry::Separator,
                 MenuEntry::Command(CommandId::new(ids::MARKS)),
                 MenuEntry::Command(CommandId::new(ids::BOOKMARKS)),
+                MenuEntry::Separator,
+                MenuEntry::Command(CommandId::new(ids::MARK)),
+                MenuEntry::Command(CommandId::new(ids::BOOKMARK)),
+                MenuEntry::Command(CommandId::new(ids::CLEAR_MARKS)),
                 MenuEntry::Separator,
                 MenuEntry::Command(CommandId::new(ids::LAYOUT_HORIZONTAL)),
                 MenuEntry::Command(CommandId::new(ids::LAYOUT_VERTICAL)),
@@ -451,6 +490,7 @@ impl AppView {
             within_active: false,
             within_view: None,
             search_debounce: None,
+            export_subscription: None,
             filters,
             filters_open: false,
             filter_attachments: false,
@@ -535,6 +575,20 @@ impl AppView {
         let mark = cx.listener(|view, _: &CommandId, _, cx| view.toggle_mark(cx));
         let bookmark = cx.listener(|view, _: &CommandId, _, cx| view.toggle_bookmark(cx));
         let clear_marks = cx.listener(|view, _: &CommandId, _, cx| view.clear_marks(cx));
+        let export_selected = cx.listener(|view, _: &CommandId, window, cx| {
+            view.open_export(ExportKind::Selected, window, cx)
+        });
+        let export_marked = cx.listener(|view, _: &CommandId, window, cx| {
+            view.open_export(ExportKind::Marked, window, cx)
+        });
+        let export_results = cx.listener(|view, _: &CommandId, window, cx| {
+            view.open_export(ExportKind::Results, window, cx)
+        });
+        let export_all = cx.listener(|view, _: &CommandId, window, cx| {
+            view.open_export(ExportKind::All, window, cx)
+        });
+        let extract_attachments =
+            cx.listener(|view, _: &CommandId, window, cx| view.extract_attachments(window, cx));
         self.commands.update(cx, |registry, cx| {
             Self::add_command(
                 registry,
@@ -642,6 +696,36 @@ impl AppView {
                 registry,
                 CommandDescriptor::action(ids::CLEAR_MARKS, "Clear Marks"),
                 clear_marks,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::EXPORT_SELECTED, "Export Selected\u{2026}"),
+                export_selected,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::EXPORT_MARKED, "Export Marked\u{2026}"),
+                export_marked,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::EXPORT_RESULTS, "Export Results\u{2026}"),
+                export_results,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::EXPORT_ALL, "Export All\u{2026}"),
+                export_all,
+                cx,
+            );
+            Self::add_command(
+                registry,
+                CommandDescriptor::action(ids::EXTRACT_ATTACHMENTS, "Extract Attachments\u{2026}"),
+                extract_attachments,
                 cx,
             );
         });
@@ -926,7 +1010,10 @@ impl AppView {
             SessionUpdate::BodySaved { path, .. } => {
                 self.status = format!("Saved the full body to {}", path.display()).into();
             }
-            SessionUpdate::Exported(_) | SessionUpdate::Statistics(_) => {}
+            SessionUpdate::Exported(report) => {
+                self.status = report.summary().into();
+            }
+            SessionUpdate::Statistics(_) => {}
         }
         cx.notify();
     }
@@ -1742,6 +1829,151 @@ impl AppView {
         } else {
             self.update_status(cx);
         }
+    }
+
+    fn export_scope(&self, kind: ExportKind, cx: &Context<Self>) -> Option<(ExportScope, String)> {
+        match kind {
+            ExportKind::Selected => {
+                let selected = self.rows.read(cx).selected_count();
+                if selected == 0 {
+                    return None;
+                }
+                // A select-all is represented by the view itself, so rows
+                // that were never paged in are still exported.
+                if u64::try_from(selected).ok() == Some(self.view_total) {
+                    let view = self.session.view()?;
+                    return Some((
+                        ExportScope::View(view.id),
+                        format!("all {selected} selected messages"),
+                    ));
+                }
+                let sequences = self.selected_sequences(cx);
+                if sequences.len() != selected {
+                    // A partial selection that reaches unloaded rows cannot
+                    // be named exactly; refuse rather than export a subset.
+                    return None;
+                }
+                Some((
+                    ExportScope::Selected(sequences),
+                    format!("{selected} selected message(s)"),
+                ))
+            }
+            ExportKind::Marked => {
+                let sequences: Vec<u64> = self.marks.borrow().iter().copied().collect();
+                if sequences.is_empty() {
+                    return None;
+                }
+                let count = sequences.len();
+                Some((
+                    ExportScope::Selected(sequences),
+                    format!("{count} marked message(s)"),
+                ))
+            }
+            ExportKind::Results => {
+                let view = self.session.view()?;
+                Some((
+                    ExportScope::View(view.id),
+                    format!("{} messages in the current results", view.total),
+                ))
+            }
+            ExportKind::All => {
+                let archive = self.session.archive()?;
+                Some((
+                    ExportScope::All,
+                    format!("all {} messages", archive.message_count),
+                ))
+            }
+        }
+    }
+
+    pub fn open_export(&mut self, kind: ExportKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((scope, description)) = self.export_scope(kind, cx) else {
+            self.status =
+                "Nothing is exportable there, or some selected rows are not loaded yet.".into();
+            cx.notify();
+            return;
+        };
+        let session = cx.new(|_| ModalSession::new(ModalScope::Application));
+        let dialog =
+            cx.new(|cx| ExportDialog::new(window, scope, description, session.clone(), cx));
+        self.export_subscription =
+            Some(cx.subscribe(&dialog, |view, _, event: &ExportEvent, cx| {
+                view.export_event(event, cx)
+            }));
+        let content = dialog.clone();
+        let sheet = Sheet::new(
+            "Export",
+            560.0,
+            session,
+            move |_, _| content.clone().into_any_element(),
+            cx,
+        );
+        if !sheet::present(window.window_handle(), sheet, cx) {
+            self.status = "Close the open sheet before exporting.".into();
+            cx.notify();
+        }
+    }
+
+    fn export_event(&mut self, event: &ExportEvent, cx: &mut Context<Self>) {
+        let ExportEvent::Run {
+            scope,
+            options,
+            destination,
+        } = event;
+        if let Err(error) =
+            self.start_export(scope.clone(), options.clone(), destination.clone(), cx)
+        {
+            self.report_session(error, cx);
+        }
+    }
+
+    /// Start a bounded export through the session. The command and the
+    /// dialog share this entry point.
+    pub fn start_export(
+        &mut self,
+        scope: ExportScope,
+        options: ExportOptions,
+        destination: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SessionError> {
+        let status = format!("Exporting to {}\u{2026}", destination.display());
+        self.session.export(scope, options, destination)?;
+        self.status = status.into();
+        cx.notify();
+        Ok(())
+    }
+
+    fn extract_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.session.view() else {
+            self.status = "Open a result before extracting attachments.".into();
+            cx.notify();
+            return;
+        };
+        let scope = ExportScope::View(view.id);
+        let provider = Rc::new(StdFsProvider::new());
+        let app = cx.entity();
+        OpenPanel::new(provider)
+            .title("Extract Attachments")
+            .allows_multiple(false)
+            .can_choose_files(false)
+            .can_choose_directories(true)
+            .on_finish(move |outcome, cx| {
+                let Some(directory) = outcome.paths.first().cloned() else {
+                    return;
+                };
+                app.update(cx, |app, cx| {
+                    match app.session.export_attachments(
+                        scope.clone(),
+                        ExportNaming::DateSubject,
+                        directory,
+                    ) {
+                        Ok(()) => app.status = "Extracting attachments\u{2026}".into(),
+                        Err(error) => app.report_session(error, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .run_modal(window, cx);
     }
 
     fn show_syntax_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {

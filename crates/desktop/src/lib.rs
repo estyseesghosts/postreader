@@ -7,5 +7,6 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod export;
 pub mod reader;
 pub mod settings;

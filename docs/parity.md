@@ -47,15 +47,15 @@ semantics come from the upstream backend, not from an approximation.
 
 | Upstream | Source | Desktop route | Status |
 |---|---|---|---|
-| EML single/multiple, `--qp` | `export/eml.rs` | Export sheet → EML, Save As | pending |
-| CSV, separator, File column | `export/csv.rs` | Export sheet → CSV | pending |
-| TXT | `export/text.rs` | Export sheet → TXT | pending |
-| HTML sanitized/raw/remote/inline | `export/html.rs` | Export sheet → HTML with warned options | partial |
-| MBOX selection | `export/mbox.rs` | Export sheet → MBOX file | pending |
-| Maildir | `export/maildir.rs` | Export sheet → Maildir directory | pending |
-| attachments, date/sequence naming | `export/attachment.rs` | Save Attachment(s), Tools → Extract Attachments | partial |
-| merge inputs, dedup, source header | `export/mbox.rs` | Tools → Merge Mailboxes | pending |
-| marked/filtered/all scopes | `main.rs` `--query` | frozen scope count in the sheet | pending |
+| EML single/multiple, `--qp` | `export/eml.rs` | File > Export… → EML, quoted-printable option | done |
+| CSV, separator, File column | `export/csv.rs` | File > Export… → CSV, separator field | done |
+| TXT | `export/text.rs` | File > Export… → Text | done |
+| HTML sanitized/raw/remote/inline | `export/html.rs` | File > Export… → HTML with warned non-default options | done |
+| MBOX selection | `export/mbox.rs` | File > Export… → MBOX | done |
+| Maildir | `export/maildir.rs` | File > Export… → Maildir | done |
+| attachments, date/sequence naming | `export/attachment.rs` | Save Attachment(s), File > Extract Attachments… | partial |
+| merge inputs, dedup, source header | `export/mbox.rs` | Tools > Merge Mailboxes | pending |
+| marked/filtered/all scopes | `main.rs` `--query` | export menu freezes selected, marked, results or all | done |
 
 ## Tools and configuration
 

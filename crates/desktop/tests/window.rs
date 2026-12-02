@@ -7,7 +7,11 @@ use std::time::Instant;
 
 use gpui::App;
 use gpui::TestAppContext;
+use mbox_archive::ExportFormat;
+use mbox_archive::ExportOptions;
+use mbox_archive::ExportScope;
 use mbox_desktop::app::AppView;
+use mbox_desktop::app::ExportKind;
 use mbox_desktop::reader::ReaderMode;
 use mbox_desktop::settings::Settings;
 use mbox_viewer::session::ArchiveSession;
@@ -391,6 +395,70 @@ fn marks_bookmarks_and_threading_are_window_state() {
     assert!(wait_for_rows(&view, cx, 3), "threading keeps the row count");
     view.update(cx, |view, cx| view.set_threaded(false, cx));
     assert!(wait_for_rows(&view, cx, 3), "flat view restored");
+}
+
+#[test]
+fn exporting_through_the_window_writes_the_chosen_format() {
+    let fixture = Fixture::new(3);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 3), "the archive opened");
+
+    let destination = fixture.dir.path().join("messages.csv");
+    view.update(cx, |view, cx| {
+        view.start_export(
+            ExportScope::All,
+            ExportOptions {
+                format: ExportFormat::Csv,
+                ..ExportOptions::default()
+            },
+            destination.clone(),
+            cx,
+        )
+        .expect("export started");
+    });
+
+    let deadline = Instant::now() + DEADLINE;
+    let mut written = false;
+    while Instant::now() < deadline {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.drain_once(cx);
+            });
+        });
+        cx.run_until_parked();
+        if std::fs::metadata(&destination).is_ok_and(|meta| meta.len() > 0) {
+            written = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(written, "the CSV export produced a file");
+    let csv = std::fs::read_to_string(&destination).expect("csv");
+    assert!(csv.lines().count() >= 4, "one header and three messages");
+
+    // The Export sheet renders a frozen description and a run button.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_export(ExportKind::Results, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("export-run").is_some(),
+        "the export sheet is on screen"
+    );
 }
 
 #[test]
