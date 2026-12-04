@@ -62,6 +62,29 @@ impl InlineImages {
         entry: &MailEntry,
         body: &MailBody,
     ) -> crate::error::Result<Self> {
+        // Read the message only when the HTML actually refers to a `cid:` and
+        // some attachment could supply it.
+        let refers_to_cid = body
+            .html
+            .as_deref()
+            .is_some_and(|h| h.to_ascii_lowercase().contains("cid:"));
+        let has_candidate = body
+            .attachments
+            .iter()
+            .any(|a| a.content_id.is_some() && a.content_type.to_ascii_lowercase().starts_with("image/"));
+        if !refers_to_cid || !has_candidate {
+            return Ok(Self::default());
+        }
+        let raw = store.get_raw_message(entry)?;
+        Self::from_raw(&raw, body)
+    }
+
+    /// Build the set from an already-read raw message and its parsed body.
+    ///
+    /// Same rules as [`load`](Self::load), but the caller supplies the raw
+    /// bytes (Postreader holds them for the export job), so the message is not
+    /// read from the mailbox a second time.
+    pub fn from_raw(raw: &[u8], body: &MailBody) -> crate::error::Result<Self> {
         let refers_to_cid = body
             .html
             .as_deref()
@@ -75,8 +98,7 @@ impl InlineImages {
         if !refers_to_cid || candidates.is_empty() {
             return Ok(Self::default());
         }
-        let raw = store.get_raw_message(entry)?;
-        let decoded = crate::parser::mime::extract_attachments(&raw, &candidates)?;
+        let decoded = crate::parser::mime::extract_attachments(raw, &candidates)?;
         Ok(Self::from_parts(candidates.iter().zip(decoded).filter_map(
             |(att, bytes)| Some((att.content_id.clone()?, bytes?)),
         )))
@@ -727,6 +749,49 @@ mod tests {
         );
         assert_eq!(clean.matches(&expected).count(), 2, "{clean}");
         assert!(!clean.contains("cid:"), "{clean}");
+    }
+
+    #[test]
+    fn test_inline_images_from_raw_defaults_without_cid_or_image() {
+        use crate::model::attachment::AttachmentMeta;
+        // No `cid:` reference in the HTML: nothing to embed.
+        let body = MailBody {
+            text: None,
+            html: Some("<p>hi</p>".to_string()),
+            raw_headers: String::new(),
+            attachments: vec![],
+        };
+        assert!(
+            InlineImages::from_raw(b"Subject: x\n\nbody\n", &body)
+                .unwrap()
+                .is_empty(),
+            "no cid: reference must yield no inline images"
+        );
+
+        // A `cid:` reference, but the only attachment is not an image.
+        let attachment = AttachmentMeta {
+            filename: "a.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size: 1,
+            encoding: "base64".to_string(),
+            content_id: Some("a@x".to_string()),
+            is_inline: true,
+            content_offset: 0,
+            content_length: 0,
+            part_index: 0,
+        };
+        let body = MailBody {
+            text: None,
+            html: Some("<img src=\"cid:a@x\">".to_string()),
+            raw_headers: String::new(),
+            attachments: vec![attachment],
+        };
+        assert!(
+            InlineImages::from_raw(b"Subject: x\n\nbody\n", &body)
+                .unwrap()
+                .is_empty(),
+            "a non-image attachment must not be embedded"
+        );
     }
 
     #[test]

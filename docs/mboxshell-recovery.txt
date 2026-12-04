@@ -1,0 +1,739 @@
+# Recovering the Postreader mboxShell fork — implementation plan
+
+Status: plan, not yet executed
+Target: a Linux machine with a working Rust/rustup install and Git
+Goal (and the ONLY goal): recreate the mboxShell fork that Postreader depends on, put it
+somewhere it cannot be lost again, and get `cargo build -p mbox-desktop`, `cargo test
+--workspace` and `scripts/check-headless.sh` passing on Linux.
+
+Out of scope (do NOT do these, even if you notice problems):
+- Any Postreader feature work, refactoring or bug fixing not required to compile.
+- Upgrading mboxShell past the base revision, or "improving" upstream code.
+- Changing dependency versions, the toolchain pin or the GPUI/Silvestris pins.
+- Reformatting files you did not otherwise need to change.
+
+## Ground rules for the implementer (read before every task)
+
+1. **Work in order.** Do not start a task until the previous task's "Done when" list is all true.
+2. **Stop and ask instead of guessing.** Every task has STOP conditions. If one triggers, write
+   down exactly what you saw (command, output, file and line) and stop. A wrong guess here
+   produces a fork that compiles but behaves differently from the one Postreader was tested on.
+3. **One logical change per commit.** Commit message format: `fork: <what changed>` with a
+   body explaining *why*. Never mix a move with an edit in one commit (see Task 5).
+4. **Style authority:** Google's Rust Style Guide
+   (https://google.github.io/styleguide/rustguide.html), which defers to the official Rust
+   Style Guide and `rustfmt`. When this plan cites a rule, it uses the guide's section title
+   in quotes, e.g. "Don't use glob imports". Inside mboxShell, consistency with existing
+   upstream code wins over personal taste. The guide states its goal is to minimise
+   surprise. Where an upstream pattern conflicts with the guide (for example upstream uses
+   `&mut dyn FnMut` callbacks), copy the upstream pattern, because the fork must stay a
+   small, reviewable diff against upstream.
+5. **Never use** `unwrap()` in non-test code ("Prefer `expect` over `unwrap`", "Prefer
+   pattern matching over check-then-unwrap"). Never use `unsafe` (upstream forbids it in
+   `Cargo.toml`: `[lints.rust] unsafe_code = "forbid"`). Never add `#[allow(...)]` to
+   silence a warning: fix the cause, or STOP and report it.
+6. **Never** run `cargo update`, `cargo upgrade` or delete a `Cargo.lock`. Lockfiles are evidence.
+7. Keep a running log file, `recovery-log.md`, outside all three repositories, for example
+   `~/src/recovery-log.md`. Every command you run in a "verification" step and its result
+   goes in it.
+
+---
+
+## Task 1 — Harvest evidence (read-only; no code changes)
+
+**Why:** The original patch may still exist in Git history, CI or another machine. Even if it
+doesn't, Postreader's call sites are the specification for what the fork must provide. This
+task must finish before any code is written.
+
+### Instructions
+
+1. Clone Postreader with full history:
+```sh
+   mkdir -p ~/src/postreader-ws && cd ~/src/postreader-ws
+   git clone https://github.com/estyseesghosts/postreader.git
+   cd postreader
+```
+2. **Try to recover the lost fork document from history:**
+```sh
+   git log --all --oneline -- docs/fork-mboxshell.md
+```
+   - If this prints any commit, run `git show <that-commit>:docs/fork-mboxshell.md` for the
+     newest commit in which the file still existed, and save the output into your log. If
+     the newest commit is the one that deleted the file, use its parent instead:
+     `git show <commit>^:docs/fork-mboxshell.md`.
+   - This document is the highest-quality evidence that exists. If you recover it, it
+     overrides this plan wherever they disagree. Note every disagreement in the log and tell
+     the owner.
+3. **Search all of history for patch text or fork references:**
+```sh
+   git log --all --oneline -S parse_headers_scanned_cancelable
+   git log --all --oneline -S 'mboxshell::threading'
+   grep -rn -i -E 'fork|headless|cancel|threading|mboxshell' \
+     README.md AGENTS.md postreader.md docs/ .github/
+```
+   Copy every hit that describes the fork into your log.
+4. **Check CI.** Open every file in `.github/workflows/`.
+   - Look for how CI obtained `../mboxshell`: a `git clone`, an `actions/checkout` with a
+     `repository:` key, a cache, or an artifact.
+   - If CI clones the fork from a URL, that URL is the fork. STOP and report it to the owner.
+5. **Ask the owner** (do not skip this): "Is there any other copy of the mboxshell folder?
+   For example another computer, the Windows machine used for the release build, a backup
+   drive, cloud sync, or an old zip?" Record the answer.
+6. **Record the dependency declarations exactly.** Cargo resolves `path =` relative to the
+   directory of the `Cargo.toml` that contains it, not relative to where you run Cargo.
+```sh
+   grep -rn -E 'mboxshell|silvestris' --include=Cargo.toml .
+```
+   For each hit, record:
+   - the file;
+   - the full dependency line, including `default-features` and `features = [...]`;
+   - the absolute directory it resolves to (work it out by hand from the file's directory).
+7. **Record what `Cargo.lock` says about mboxshell:**
+```sh
+   awk '/^\[\[package\]\]/{p=0} /^name = "mboxshell"/{p=1} p' Cargo.lock
+```
+   Record the `version =` and the full `dependencies = [...]` list. A path dependency has no
+   `source =` line, which is expected. Note whether `ratatui`, `crossterm`, `clap`,
+   `indicatif` or `signal-hook` appear in that list.
+8. **Extract the exact API contract from the call sites:**
+```sh
+   grep -rn -E 'mboxshell::|MboxParser|parse_headers_scanned|threading::|MboxError' crates/
+```
+   For each of `parse_headers_scanned_cancelable` (in `crates/archive/src/builder.rs` and
+   `crates/archive/src/merge.rs`) and `build_threads` (in the archive query code), copy into
+   the log:
+   - the full call expression with every argument;
+   - the type of each argument (open the file and find where each variable is defined; for
+     example, is the cancel argument an `&AtomicBool`, an `Arc<AtomicBool>`, a closure, or a
+     Postreader type?);
+   - how the return value is handled: is it matched against `MboxError::Cancelled`, is it
+     `?`-propagated, does it read the returned `u64` count?
+
+   Also record every other `mboxshell::` path Postreader uses, for example
+   `mboxshell::parser::...` or `mboxshell::search::...`. Each of those must still exist in
+   the fork.
+9. Read `AGENTS.md` and `rust-toolchain.toml` in full. Record any rule `AGENTS.md` imposes on
+   changes. Those rules apply to you too.
+
+### Deliverables
+- `recovery-log.md` containing:
+  - the `fork-mboxshell.md` contents (or the line "not in history");
+  - CI findings;
+  - the owner's answer about backups;
+  - the resolved dependency paths;
+  - the `Cargo.lock` block;
+  - an **API contract table** with one row per mboxshell item Postreader uses: item path,
+    call site (`file:line`), argument types, return handling.
+
+### Avoidables
+- Editing any file in the Postreader repository.
+- Guessing an argument type from its name. Trace it to its definition.
+- Treating the attached analysis file or this plan as more authoritative than Postreader's
+  source code.
+
+### Regression traps
+- `merge.rs` and `builder.rs` may pass different callback shapes. Record both: the single
+  method must satisfy both.
+- The spelling is `cancelable` (one "l") in Postreader. Record it exactly. Do not "correct" it.
+
+### STOP conditions
+- The fork, or its full patch, is found (from history, CI or a backup). Stop and tell the
+  owner. The rest of this plan shrinks to Task 2, then "verify that copy" in Tasks 8–10.
+
+### Done when
+- Every row of the API contract table has a `file:line` and concrete types.
+
+---
+
+## Task 2 — Linux workspace layout and toolchain
+
+### Instructions
+
+1. Using the resolved paths from Task 1 step 6, create the directory layout so that every
+   `path =` resolves.
+   - The README describes `..\mboxshell` and `..\..\silvestris-fidelity-main`.
+   - Trust the resolved paths from Task 1 over the README if they differ.
+   - If the Silvestris path really is two levels above the Postreader workspace root, the
+     layout looks like this:
+```
+     ~/src/silvestris-fidelity-main/     <- Silvestris at the pinned revision
+     ~/src/postreader-ws/postreader/     <- Postreader
+     ~/src/postreader-ws/mboxshell/      <- the fork (created in Task 3)
+```
+   - Use the real directory name the manifest expects, `silvestris-fidelity-main`, even
+     though it looks like a zip-download name.
+2. Clone Silvestris and pin it:
+```sh
+   git clone <silvestris URL from the owner> silvestris-fidelity-main
+   cd silvestris-fidelity-main
+   git checkout 47160066f7c4856cebe420598b22784cfa0b3af8
+   git log -1 --format='%H %s'      # record it
+```
+   `docs/dependencies.md` also notes "paged table added in `d331cc4`". Confirm that
+   `git merge-base --is-ancestor d331cc4 HEAD` exits 0.
+3. Toolchain: from the Postreader directory, run `rustup show`. `rust-toolchain.toml` pins
+   1.98.1, and rustup installs it automatically. Record the output.
+4. Install GPUI's Linux system dependencies.
+   - Use the dependency script in the Zed repository **at the pinned GPUI revision**
+     `6b720973027999bae402df23d469026f4cced988` (`script/linux` in that tree).
+   - Read it before running it, and run only the package-install part for your distribution.
+   - Do not install a different Zed revision's list.
+
+### Deliverables
+- The directory layout exists.
+- The Silvestris HEAD hash is recorded.
+- The toolchain output is recorded.
+
+### Avoidables
+- Symlink tricks or editing `path =` values in Postreader's manifests to fit a layout you
+  prefer.
+- Checking out Silvestris `main` "because it's newer".
+
+### Regression traps
+- The Silvestris licence: `docs/dependencies.md` says not to redistribute builds until the
+  licence is resolved. Do not publish any artifact you build.
+- Postreader has never been built on Linux (the release notes say the Linux build was not
+  executed). Linux-only failures inside GPUI or Silvestris are a separate problem from the
+  fork. See the STOP condition in Task 8.
+
+### Done when
+- `ls` shows all three directories at the resolved paths.
+- Silvestris is at `47160066…`.
+
+---
+
+## Task 3 — Establish the fork base and a durable remote
+
+### Instructions
+
+1. Clone upstream mboxShell **with full history** into the resolved mboxshell path:
+```sh
+   cd ~/src/postreader-ws
+   git clone https://github.com/dcarrero/mboxshell.git mboxshell
+   cd mboxshell
+   git cat-file -t 258c6b859ea40a690ee7485e53b77f84a6a6dc73
+```
+2. Choose the base:
+   - **If it prints `commit`:** the recorded base is an upstream commit. Run:
+```sh
+     git switch -c postreader-headless 258c6b859ea40a690ee7485e53b77f84a6a6dc73
+```
+     Then run `grep '^version' Cargo.toml` and confirm the version matches the `Cargo.lock`
+     version recorded in Task 1.
+   - **If it errors:** that hash was a local commit and is lost.
+     - Use the upstream commit whose `Cargo.toml` version equals the `Cargo.lock` version
+       from Task 1. For 1.4.2 that is `3abe7dcd5ce72614c88b16da64eb3a7f63c3c7cd`.
+     - Create the branch: `git switch -c postreader-headless <that hash>`.
+     - Record in the log: "recorded base 258c6b8 unavailable; reconstructed on <hash>
+       (version X)".
+3. **Record an untouched baseline.** Do this BEFORE changing anything. Save each command's
+   full output to the log:
+```sh
+   cargo build 2>&1 | tail -5
+   cargo test 2>&1 | grep -E '^test result|FAILED|panicked'
+   cargo clippy --all-targets 2>&1 | grep -c '^warning'
+   cargo fmt --check; echo "fmt exit $?"
+```
+   You must not *add* failures or warnings relative to this baseline. Upstream warnings
+   that appear under the newer toolchain are not yours to fix.
+4. Create a durable remote **now**, before writing code.
+   - Ask the owner whether the fork repository `estyseesghosts/mboxshell` should be public
+     or private. The MIT licence permits either.
+   - Create it, add it as `origin-fork`, and push the base branch:
+```sh
+     git remote rename origin upstream
+     git remote add origin-fork git@github.com:estyseesghosts/mboxshell.git
+     git push -u origin-fork postreader-headless
+```
+   - From now on, push after every commit. This is the step that prevents a repeat of the
+     wipe.
+
+### Deliverables
+- Branch `postreader-headless` at the chosen base, pushed to the owner's GitHub.
+- Baseline results recorded in the log.
+
+### Avoidables
+- `git clone --depth 1`: it hides whether `258c6b8` exists.
+- Basing on `main`, or on any newer tag than the lockfile version.
+
+### Regression traps
+- If upstream `main` has moved past 1.4.2, building from `main` would silently change
+  parser behaviour Postreader was tested against.
+
+### Done when
+- `git log -1` on `postreader-headless` shows the chosen base.
+- `git ls-remote origin-fork` lists the branch.
+- The baseline is recorded.
+
+---
+
+## Task 4 — Make the terminal UI and CLI optional (Cargo features)
+
+**Grounding:**
+- Upstream 1.4.2 `Cargo.toml` has no `[features]` table. `clap`, `clap_complete`,
+  `clap_mangen`, `indicatif`, `tracing-subscriber`, `tracing-appender`, `ratatui`,
+  `crossterm` and `signal-hook` are unconditional dependencies.
+- `src/lib.rs` line 17 is `pub mod tui;`.
+- Postreader's `scripts/check-headless.sh` forbids ratatui, crossterm, clap, indicatif,
+  clap_complete, clap_mangen, tracing-appender and signal-hook in the desktop graph.
+- `docs/dependencies.md` requires that "the CLI and TUI keep their default feature
+  behaviour", meaning plain `cargo build` / `cargo install` behaves exactly as upstream.
+
+### Instructions
+
+1. **Find who uses each crate.** Run these from the mboxshell root and paste the results
+   into the log:
+```sh
+   for c in ratatui crossterm signal_hook clap clap_complete clap_mangen indicatif \
+            tracing_subscriber tracing_appender; do
+     echo "== $c"; grep -rln -E "\b$c::|use $c\b|extern crate $c" src/ tests/ benches/
+   done
+   grep -rn -E 'crate::tui|super::tui|mboxshell::tui' src/ tests/ benches/ \
+     | grep -v '^src/tui/' | grep -v '^src/main.rs'
+```
+   Classify every hit:
+   - **(a)** It is inside `src/tui/`, `src/main.rs`, or a test or bench that drives the
+     binary or TUI. This is expected and fine.
+   - **(b)** It is inside any other library module (`src/index`, `src/export`, `src/config.rs`,
+     `src/i18n`, …). This needs handling in step 4.
+2. **Edit `Cargo.toml`.** Mark these dependencies `optional = true` and change nothing else
+   about them (same versions, same `features`):
+   `ratatui`, `crossterm`, `signal-hook`, `clap`, `clap_complete`, `clap_mangen`,
+   `indicatif`, `tracing-subscriber`, `tracing-appender`.
+   Example:
+   `ratatui = { version = "0.30", features = ["unstable-rendered-line-info"], optional = true }`.
+   Keep the existing comments above each dependency.
+3. Add this table directly after `[dependencies]` ends, before the `[target...]` table:
+```toml
+   # Postreader fork: the library builds without a terminal or CLI. The defaults keep
+   # upstream behaviour, so `cargo build` and `cargo install` are unchanged.
+   [features]
+   default = ["cli", "tui"]
+   # The `tui` module and the crates that drive a terminal.
+   tui = ["dep:ratatui", "dep:crossterm", "dep:signal-hook"]
+   # The `mboxshell` binary's argument parsing, progress bars, completions, man page and
+   # file logging.
+   cli = [
+       "dep:clap",
+       "dep:clap_complete",
+       "dep:clap_mangen",
+       "dep:indicatif",
+       "dep:tracing-subscriber",
+       "dep:tracing-appender",
+   ]
+
+   [[bin]]
+   name = "mboxshell"
+   path = "src/main.rs"
+   required-features = ["cli", "tui"]
+```
+   - If Task 1 showed Postreader enabling a feature by a different name, use Postreader's
+     names exactly. Postreader's manifest is the contract.
+   - If a crate's step-1 hits are all in TUI code but the crate is listed under `cli` here,
+     move it to the matching feature. The lists above are a starting point; the step-1
+     evidence decides.
+4. **Handle every class-(b) hit** using exactly one of these patterns, chosen by what the
+   code is:
+   - A derive used only by the CLI, e.g. `#[derive(clap::ValueEnum)]`, becomes
+     `#[cfg_attr(feature = "cli", derive(ValueEnum))]`, with the `use` line gated by
+     `#[cfg(feature = "cli")]`.
+   - A whole function, `impl` block or module that exists only for the CLI or TUI gets
+     `#[cfg(feature = "cli")]` or `#[cfg(feature = "tui")]` on that item.
+   - **Library logic that headless code also needs and that calls one of these crates** (for
+     example an index builder that drives an `indicatif` progress bar inline): STOP. Report
+     the file and lines. Do not invent a refactor; the owner decides.
+5. **Gate `src/lib.rs` line 17** to:
+```rust
+   #[cfg(feature = "tui")]
+   pub mod tui;
+```
+6. **Integration tests and benches.** For every file in `tests/` and `benches/` that runs the
+   binary (look for `CARGO_BIN_EXE`, `assert_cmd`, `Command::new`) or uses `mboxshell::tui`,
+   add a target entry. For example, for `tests/cli.rs`:
+```toml
+   [[test]]
+   name = "cli"
+   path = "tests/cli.rs"
+   required-features = ["cli", "tui"]
+```
+   Do not add entries for tests that only use the library.
+
+### Deliverables
+- One commit, `fork: make the TUI and CLI optional cargo features`, containing only
+  `Cargo.toml`, `src/lib.rs` and any class-(b) `cfg` lines.
+
+### Avoidables
+- Making `humansize`, `unicode-width`, `html2text` or any crate *not* named by
+  `check-headless.sh` optional. That is scope creep, and those crates are not
+  terminal-specific.
+- `#[cfg(not(...))]` stub implementations, or duplicating functions per feature.
+- Changing any dependency version or feature list.
+- Glob imports of any kind (Google: "Don't use glob imports").
+
+### Regression traps
+- **Default behaviour must be identical.** `cargo build` with no flags must still produce the
+  `mboxshell` binary, and every baseline test must still run and pass.
+- **Feature unification:** if any crate in Postreader's workspace depends on `mboxshell`
+  without `default-features = false`, the defaults turn back on for everyone and the
+  headless check fails. That is a Postreader manifest question; Task 8 checks it.
+- `required-features` on `[[bin]]` means `cargo test` without the features skips binary
+  tests. That is intended. It must not skip them in the default configuration.
+
+### Verification (paste all outputs into the log)
+```sh
+cargo build && ls target/debug/mboxshell
+cargo test 2>&1 | grep -E '^test result|FAILED'        # same totals as baseline
+cargo build --lib --no-default-features
+cargo test --lib --no-default-features 2>&1 | grep -E '^test result|FAILED'
+cargo tree --no-default-features -e normal --prefix none \
+  | grep -E '^(ratatui|crossterm|clap|indicatif|clap_complete|clap_mangen|tracing-appender|signal-hook) ' \
+  && echo FAIL || echo "headless graph OK"
+cargo clippy --all-targets 2>&1 | grep -c '^warning'   # must not exceed baseline
+cargo clippy --lib --no-default-features -- -D warnings
+cargo fmt --check
+```
+
+### Done when
+- All of the above pass.
+- The default test totals equal the baseline exactly.
+
+---
+
+## Task 5 — Move JWZ threading out of the TUI (`mboxshell::threading`)
+
+**Grounding:**
+- Upstream `src/tui/threading.rs` (818 lines) imports only `std::collections`, `chrono` and
+  `crate::model::mail::MailEntry`. Its tests additionally use
+  `crate::model::address::EmailAddress`.
+- It exports `Thread`, `build_threads` and `flatten_threads_to_indices`.
+- Nothing in it depends on the TUI, so this is a pure move.
+- Postreader calls `mboxshell::threading::build_threads` (confirm with the Task 1 table).
+
+### Instructions
+
+1. **Commit A: the move alone.** Do not change the file's content at all.
+```sh
+   git mv src/tui/threading.rs src/threading.rs
+```
+2. In the same commit A, make only these wiring changes:
+   - **`src/lib.rs`:** add `pub mod threading;` in alphabetical position, between
+     `pub mod store;` and the gated `tui`. It is **not** feature-gated.
+   - **`src/tui/mod.rs`:** replace the line `pub mod threading;` with
+     `pub use crate::threading;`. This keeps the old public path `mboxshell::tui::threading`
+     working for the TUI build. A re-export is allowed in a non-leaf module (Google: "Don't
+     implement APIs in non-leaf modules" permits declarations and re-exports).
+   - **TUI imports:** fix any imports inside `src/tui/` that break. Find them with:
+```sh
+     grep -rn 'threading' src/tui/ src/main.rs
+```
+     Prefer pointing them at `crate::threading::...`.
+3. Commit A message: `fork: move JWZ threading out of the TUI module`.
+4. `git log --follow src/threading.rs` must show the upstream history. If it does not, you
+   changed the content during the move; redo the move.
+
+### Deliverables
+- One commit in which `git show --stat` shows a rename with similarity 100% (or very close)
+  plus a few lines of wiring.
+
+### Avoidables
+- Editing, "cleaning up", reformatting or re-documenting `threading.rs`.
+- Copying the file instead of moving it. Two implementations will drift.
+- Re-exporting individual items (`pub use crate::threading::build_threads;`) at the crate root.
+
+### Regression traps
+- The tests inside `threading.rs` (the duplicate-id, forged-id, 30 000-reply and 20 000-deep
+  chain tests) must still run in **both** configurations. They prove the algorithm is
+  identical and headless-safe.
+- `cargo doc --no-default-features --lib` must not emit broken intra-doc link warnings for
+  `threading`.
+
+### Verification
+```sh
+cargo test --lib --no-default-features threading 2>&1 | grep -E '^test result'   # all pass
+cargo test threading 2>&1 | grep -E '^test result'
+cargo build && cargo build --lib --no-default-features
+cargo doc --no-default-features --lib 2>&1 | grep -i warn || echo "docs OK"
+```
+
+### Done when
+- Both configurations pass.
+- The rename is visible in `git show --stat HEAD`.
+- The branch is pushed.
+
+---
+
+## Task 6 — Cancellable header scanner (`parse_headers_scanned_cancelable`)
+
+**Grounding** (upstream `src/parser/mbox.rs`, 1.4.2):
+- `parse_headers_scanned` (lines 234–365) streams the file line by line through
+  `read_line_capped`.
+- Its callback type `ScannedHeaderCallback` returns a keep-going `bool`. That lets a caller
+  stop only when the next message boundary is reached. A single multi-gigabyte message (or a
+  newline-free run) therefore cannot be interrupted.
+- `parse_headers_only` (lines 217–226) is already a thin wrapper that delegates to
+  `parse_headers_scanned`. Copy that wrapper pattern.
+- `MboxError::Cancelled` ("The user cancelled the operation") already exists in
+  `src/error.rs`. Reuse it; do not add a new error variant.
+
+### Instructions
+
+1. Compare the API contract table from Task 1 with the default signature below. **If they
+   differ in any way, Postreader's call sites win.** That includes:
+   - the cancel argument's type (for example `&Arc<AtomicBool>` or a closure);
+   - argument order;
+   - the return handling, for example Postreader expecting `Ok(count)` on cancel rather
+     than `Err(MboxError::Cancelled)`.
+
+   Adapt the default to match. If the call sites use a Postreader-defined type, STOP: the
+   fork must not depend on Postreader.
+
+   Default signature:
+```rust
+   pub fn parse_headers_scanned_cancelable(
+       &self,
+       header_callback: &mut ScannedHeaderCallback<'_>,
+       progress_callback: Option<&dyn Fn(u64, u64)>,
+       cancel: &AtomicBool,
+   ) -> Result<u64>
+```
+2. **Refactor without duplicating the loop:**
+   - **a.** Rename the existing body of `parse_headers_scanned` into a new **private** method
+     on the same `impl`:
+```rust
+     fn scan_headers(
+         &self,
+         header_callback: &mut ScannedHeaderCallback<'_>,
+         progress_callback: Option<&dyn Fn(u64, u64)>,
+         cancel: Option<&AtomicBool>,
+     ) -> Result<u64>
+```
+   - **b.** Make `parse_headers_scanned` a one-line delegate:
+     `self.scan_headers(header_callback, progress_callback, None)`. Keep its existing doc
+     comment unchanged.
+   - **c.** Add the public method directly below it, with a doc comment:
+```rust
+     /// Like [`parse_headers_scanned`](Self::parse_headers_scanned), but stops with
+     /// [`MboxError::Cancelled`] once `cancel` is set.
+     ///
+     /// The flag is checked before every physical line, so cancellation takes effect even
+     /// in the middle of one very large message, which the callback's return value alone
+     /// cannot interrupt. Messages already passed to `header_callback` stay delivered; the
+     /// message being read when the flag is seen is not.
+     pub fn parse_headers_scanned_cancelable(
+         &self,
+         header_callback: &mut ScannedHeaderCallback<'_>,
+         progress_callback: Option<&dyn Fn(u64, u64)>,
+         cancel: &AtomicBool,
+     ) -> Result<u64> {
+         self.scan_headers(header_callback, progress_callback, Some(cancel))
+     }
+```
+   - **d.** In `scan_headers`, add this as the **first statement inside `loop {`**, before
+     `line_buf.clear();`:
+```rust
+     // Before each read, so even a single huge message can be interrupted.
+     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+         return Err(MboxError::Cancelled);
+     }
+```
+     `Relaxed` is correct here. The flag only asks the loop to stop; no other data is
+     published through it. Do not add a stronger ordering "to be safe". Do not add the check
+     anywhere else.
+   - **e.** Add the import `use std::sync::atomic::{AtomicBool, Ordering};` to the
+     `use std::...` group at the top. That `{...}` form is allowed: it imports from one
+     module (Google: "A `use` statement should import items from one module").
+3. **Tests.** Add these to the existing `mod tests` in `mbox.rs`, copying the style of
+   `test_scanned_attachment_flag_per_message`: a `tempfile::NamedTempFile` with written
+   bytes. Each `assert!` gets a context string (Google: "Use context strings to clarify
+   assertions").
+   - **`test_cancelable_stops_before_start_when_preset`**
+     - Setup: flag already `true`, three-message mailbox.
+     - Expect: `matches!(result, Err(MboxError::Cancelled))`, and the callback was called 0
+       times.
+   - **`test_cancelable_stops_after_flag_set_in_callback`**
+     - Setup: the callback sets the flag on its first call and returns `true`.
+     - Expect: `Err(MboxError::Cancelled)`, and exactly 1 callback call.
+   - **`test_cancelable_without_cancel_matches_scanned`**
+     - Setup: run both methods on the same issue-51 fixture bytes, with the flag `false`.
+     - Expect: equal counts and equal `(offset, length, has_attachment)` vectors.
+   - **`test_cancelable_interrupts_inside_oversized_message`**
+     - Setup: the first message has a body line longer than `MAX_LINE_RETAIN`, as in
+       `test_oversized_line_offsets_stay_exact`. Set the flag from a `progress_callback` on
+       its first call.
+     - Expect: `Err(MboxError::Cancelled)` and 0 header-callback calls. Progress fires
+       every 4 MB, and the 8 MB line is still inside message 1.
+     - If this test is too slow on your machine (more than a few seconds), keep it anyway;
+       it is the reason the feature exists.
+
+### Deliverables
+- Commit `fork: add a cancellable header scan for headless callers`, touching only
+  `src/parser/mbox.rs`.
+
+### Avoidables
+- Copy-pasting the 130-line loop into a second function.
+- Changing `parse_headers_scanned`'s or `parse_headers_only`'s signature or behaviour.
+- New error variants, `panic!` on cancel, `std::process::exit`, threads or timers.
+- Spelling the method `cancellable`. Postreader calls `cancelable`.
+- Making `scan_headers` `pub`.
+
+### Regression traps
+- Every pre-existing test in `mbox.rs` must pass unchanged. In particular, the boundary
+  tests guard bugs fixed upstream in issues #15, #16, #35 and #51:
+  - `test_header_line_straddling_buffer_boundary`
+  - `test_oversized_line_offsets_stay_exact`
+  - `test_intermediate_message_without_blank_line_is_not_dropped`
+- Performance: one relaxed atomic load per line is negligible. If you see a different
+  `cargo bench --bench parsing` result versus baseline beyond noise (more than 5%), STOP
+  and report.
+
+### Verification
+```sh
+cargo test --lib --no-default-features parser::mbox 2>&1 | grep -E '^test result|FAILED'
+cargo test 2>&1 | grep -E '^test result|FAILED'
+cargo clippy --lib --no-default-features -- -D warnings
+cargo fmt --check
+```
+
+### Done when
+- All tests pass in both configurations.
+- `git diff upstream-base -- src/parser/mbox.rs` shows: the new import, the rename to
+  `scan_headers`, two thin public methods, one `if` block and the new tests. Nothing else.
+
+---
+
+## Task 7 — Document the fork (in both repositories)
+
+### Instructions
+
+1. In the fork, create `docs/fork-mboxshell.md`. If Task 1 recovered the original, start
+   from its text and update the facts. It must contain:
+   - **The base:** upstream URL, base commit hash and version, and whether it is the
+     recorded `258c6b8` or a reconstruction.
+   - **The three changes:** for each, what it is and why Postreader needs it. One short
+     paragraph each.
+   - **The public API Postreader relies on:** the exact table from Task 1.
+   - **How to verify:** the Task 4–6 command blocks.
+   - **How to rebase onto a newer upstream:** `git fetch upstream`, then rebase, then rerun
+     the verification. Plus the warning that a rebase changes parser behaviour Postreader
+     was tested on.
+2. Commit as `fork: document the Postreader patch` and push.
+3. In Postreader, on a branch called `restore-fork-docs`:
+   - Copy the same file to `docs/fork-mboxshell.md`. The file is referenced by
+     `docs/dependencies.md` but missing.
+   - In `docs/dependencies.md`, change only the mboxShell row's Revision cell: the base hash
+     plus "fork `estyseesghosts/mboxshell@<fork HEAD hash>`".
+   - Do not touch other rows. The Silvestris licence note stays as written.
+
+### Deliverables
+- The fork doc in both repositories.
+- A one-cell edit to `dependencies.md`.
+
+### Avoidables
+- Rewriting `README.md` or the build instructions.
+- Switching Postreader's `path =` dependency to a `git =` dependency without the owner
+  asking. That changes the development workflow `dependencies.md` describes. Offer it as a
+  suggestion in your final report instead.
+
+### Done when
+- Both files exist and agree.
+- The hashes in them match `git rev-parse HEAD` of the fork after its final commit. If you
+  commit again later, update them.
+
+---
+
+## Task 8 — Build Postreader against the fork on Linux
+
+### Instructions
+1. From the Postreader directory, check which mboxshell features are active and why:
+```sh
+   cargo tree -p mbox-desktop -e features -i mboxshell
+```
+   It must show neither `mboxshell feature "tui"` nor `"cli"`. If it does, the output
+   shows which workspace crate turns them on. STOP and report; do not edit Postreader's
+   manifests on your own.
+2. Run these in order, stopping at the first failure:
+```sh
+   cargo build -p mbox-desktop
+   sh scripts/check-headless.sh
+   cargo test --workspace
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo fmt --all --check
+   cargo build --release -p mbox-desktop
+```
+3. Triage any failure:
+   - **Compile errors naming `mboxshell::` items** are fork problems. Compare them with the
+     API contract table, fix the fork, add a test in the fork for the fixed item, and
+     re-run Tasks 4–6 verification.
+   - **Errors inside GPUI, Silvestris or system libraries** (missing `.so`, `pkg-config`,
+     Wayland or X11) are Linux environment problems, not fork problems:
+     - Install the missing system package per Task 2 step 4 and retry.
+     - If the error persists after installing it, or the error is in Rust code of GPUI or
+       Silvestris, STOP and report. Postreader's Linux build was never verified, so this
+       is new territory for the owner to decide.
+
+### Avoidables
+- Editing Postreader source to make it compile against a fork that doesn't match its call
+  sites. The fork adapts to Postreader, never the reverse.
+- `--no-verify`, disabling the headless script, or `#[allow]` attributes.
+
+### Regression traps
+- `check-headless.sh` uses `--edges normal`. Dev-dependencies are excluded on purpose, so
+  don't "fix" it.
+- A green `cargo build` with the headless script failing means the fork is wrong. Do not
+  stop there.
+
+### Done when
+- All six commands pass, and their outputs are in the log.
+
+---
+
+## Task 9 — Behavioural smoke test
+
+### Instructions
+1. Build a small test mailbox (about 3 MB is enough). Combine:
+   - the issue-51 attachment sample from `mbox.rs` tests;
+   - a 3-message reply chain using `In-Reply-To` / `References`;
+   - one message with a single body line larger than 9 MB.
+2. Run `cargo run --release -p mbox-desktop -- /path/to/test.mbox` and check:
+   - the message count is correct;
+   - threaded view groups the reply chain into one conversation;
+   - cancelling indexing during the oversized message stops promptly with no crash, and
+     reopening rebuilds cleanly.
+3. Run upstream's own binary from the fork with default features on the same file:
+   `cargo run --release -- stats test.mbox`. The counts must match Postreader's.
+
+### Deliverables
+- Results in the log, with screenshots if possible.
+
+### Done when
+- The counts match and cancellation behaves as described.
+- Note that native visual acceptance was waived for the release, so record what you saw
+  rather than claiming visual parity.
+
+---
+
+## Task 10 — Final regression checklist and hand-off
+
+Tick every line and paste the evidence into the log:
+
+- [ ] The fork branch `postreader-headless` is pushed. `git status` is clean in all three
+      repositories, except Postreader's `restore-fork-docs` branch.
+- [ ] Fork, default features: build OK, `target/debug/mboxshell` exists, test totals equal
+      the baseline, clippy warnings ≤ baseline.
+- [ ] Fork, `--no-default-features`: lib builds, lib tests pass, zero forbidden crates in
+      `cargo tree -e normal`.
+- [ ] `git diff <base>..postreader-headless --stat` touches only: `Cargo.toml`,
+      `src/lib.rs`, `src/threading.rs` (rename), `src/tui/mod.rs` and any TUI import lines,
+      `src/parser/mbox.rs`, class-(b) `cfg` lines from Task 4, `docs/fork-mboxshell.md`.
+      **Anything else must be explained in the log or reverted.**
+- [ ] Postreader: build, `check-headless.sh`, workspace tests, clippy, fmt and release
+      build all pass on Linux.
+- [ ] `docs/fork-mboxshell.md` is present in both repositories, and its hashes equal the
+      current fork HEAD.
+- [ ] The Silvestris licence caveat is untouched, and no build artifacts were published.
+- [ ] The report to the owner lists:
+  - every STOP that occurred;
+  - whether the base is the recorded `258c6b8` or a reconstruction;
+  - any differences from a recovered `fork-mboxshell.md`;
+  - suggestions deliberately not acted on (for example a `git =` dependency, or CI that
+    clones the fork).

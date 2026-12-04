@@ -433,7 +433,7 @@ pub fn mbox_record(raw: &[u8], entry: &MailEntry) -> Vec<u8> {
 /// What to append so `data` ends in a blank line — the gap an mbox needs
 /// before the next `From ` separator — using the data's own line ending.
 /// Empty when it already ends in one (every message but a file's last does).
-fn separator_padding(data: &[u8]) -> &'static [u8] {
+pub fn separator_padding(data: &[u8]) -> &'static [u8] {
     if data.is_empty() || data.ends_with(b"\n\n") || data.ends_with(b"\r\n\r\n") {
         b""
     } else if data.ends_with(b"\r\n") {
@@ -557,7 +557,7 @@ fn append_demoting_source_headers(out: &mut Vec<u8>, message: &[u8]) {
 
 /// Strip control characters (CR/LF/NUL/DEL…) so an origin file name can never
 /// break out of its header value and inject additional headers.
-fn sanitize_header_value(value: &str) -> String {
+pub fn sanitize_header_value(value: &str) -> String {
     value
         .chars()
         .filter(|c| {

@@ -91,7 +91,7 @@ pub fn export_multiple_eml_opts(
 /// Generate a sanitized filename for an EML export.
 ///
 /// Format: `{date}_{from}_{subject}.eml`, truncated to 200 chars.
-fn eml_filename(entry: &MailEntry) -> String {
+pub fn eml_filename(entry: &MailEntry) -> String {
     let date = filename_date_stamp(&entry.date);
     let from = sanitize_filename_part(&entry.from.address, 30);
     let subject = sanitize_filename_part(&entry.subject, 80);
@@ -108,7 +108,7 @@ fn eml_filename(entry: &MailEntry) -> String {
 ///
 /// A leading UTF-8 BOM is skipped as well. [`MboxStore`] already drops it,
 /// but bytes from elsewhere may still carry one.
-pub(crate) fn skip_from_line(raw: &[u8]) -> &[u8] {
+pub fn skip_from_line(raw: &[u8]) -> &[u8] {
     let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(raw);
     if raw.starts_with(b"From ") {
         // Find the end of the first line
@@ -125,7 +125,7 @@ pub(crate) fn skip_from_line(raw: &[u8]) -> &[u8] {
 /// was escaped by prepending an extra `>`. To produce a standards-compliant
 /// RFC 5322 message we strip exactly one leading `>` from those lines.
 /// Also trims a trailing blank line that MBOX adds as a message separator.
-pub(crate) fn unescape_mboxrd(body: &[u8]) -> Vec<u8> {
+pub fn unescape_mboxrd(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len());
     let mut at_line_start = true;
 
@@ -163,6 +163,102 @@ pub(crate) fn unescape_mboxrd(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Streaming form of [`unescape_mboxrd`].
+///
+/// Feed message bytes with [`push`](Self::push); it appends to `out` the bytes
+/// that are safe to emit, holding back a trailing partial line (its `>`-prefix
+/// may still turn out to be an mboxrd escape) and a trailing blank-line run
+/// (which [`unescape_mboxrd`] trims at the end). Call [`finish`](Self::finish)
+/// once at end of input. The bytes written across all calls are identical to
+/// [`unescape_mboxrd`] applied to the whole input, however it is chunked.
+#[derive(Debug, Default)]
+pub struct MboxrdUnescaper {
+    buf: Vec<u8>,
+    at_line_start: bool,
+}
+
+impl MboxrdUnescaper {
+    /// A new unescaper, at the start of a message.
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            at_line_start: true,
+        }
+    }
+
+    /// Feed the next chunk of message bytes, appending safe output to `out`.
+    pub fn push(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.extend_from_slice(data);
+        let cut = processable_end(&buf);
+        process_mboxrd(&mut self.at_line_start, &buf[..cut], out);
+        buf.drain(..cut);
+        self.buf = buf;
+    }
+
+    /// Flush the held-back tail, appending the final output to `out`.
+    pub fn finish(&mut self, out: &mut Vec<u8>) {
+        let buf = std::mem::take(&mut self.buf);
+        // The held-back bytes are a trailing blank-line run followed by a
+        // final partial line. Process the partial line, then apply the exact
+        // trailing-blank-line trim `unescape_mboxrd` uses to the newline run.
+        let mut end = buf.len();
+        while end > 0 && matches!(buf[end - 1], b'\r' | b'\n') {
+            end -= 1;
+        }
+        process_mboxrd(&mut self.at_line_start, &buf[..end], out);
+        let mut trailing = buf[end..].to_vec();
+        while trailing.ends_with(b"\n\n") || trailing.ends_with(b"\r\n\r\n") {
+            trailing.pop();
+            if trailing.last() == Some(&b'\r') {
+                trailing.pop();
+            }
+        }
+        out.extend_from_slice(&trailing);
+        self.at_line_start = true;
+    }
+}
+
+/// Index just past the last complete line, minus a trailing blank-line run.
+///
+/// Everything at or after this index is held back by [`MboxrdUnescaper`]: a
+/// final partial line and the newlines that may still be trimmed.
+fn processable_end(buf: &[u8]) -> usize {
+    let mut end = match buf.iter().rposition(|&b| b == b'\n') {
+        Some(i) => i + 1,
+        None => return 0,
+    };
+    while end > 0 && matches!(buf[end - 1], b'\r' | b'\n') {
+        end -= 1;
+    }
+    end
+}
+
+/// Apply the mboxrd `From `-line unescape to `bytes`, starting at
+/// `at_line_start` and updating it, appending to `out`.
+fn process_mboxrd(at_line_start: &mut bool, bytes: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if *at_line_start && bytes[i] == b'>' {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b'>' {
+                j += 1;
+            }
+            if bytes[j..].starts_with(b"From ") {
+                out.extend_from_slice(&bytes[i + 1..j]);
+                out.extend_from_slice(b"From ");
+                i = j + b"From ".len();
+                *at_line_start = false;
+                continue;
+            }
+        }
+        let b = bytes[i];
+        out.push(b);
+        *at_line_start = b == b'\n';
+        i += 1;
+    }
+}
+
 /// Re-encode every text/* part of a message as quoted-printable.
 ///
 /// Works for both single-part and multipart messages. For multipart,
@@ -179,7 +275,7 @@ pub(crate) fn unescape_mboxrd(body: &[u8]) -> Vec<u8> {
 /// emitted unchanged.
 const MAX_QP_MULTIPART_DEPTH: usize = 32;
 
-fn reencode_message_as_qp(eml: Vec<u8>) -> Vec<u8> {
+pub fn reencode_message_as_qp(eml: Vec<u8>) -> Vec<u8> {
     reencode_message_as_qp_depth(eml, 0)
 }
 
@@ -991,5 +1087,36 @@ mod tests {
             .with_ymd_and_hms(-262_143, 12, 31, 0, 0, 0)
             .unwrap();
         assert_eq!(filename_date_stamp(&past), "00000000_000000");
+    }
+
+    #[test]
+    fn test_mboxrd_unescaper_matches_batch_for_any_chunking() {
+        // The streaming unescaper must produce exactly what the batch
+        // `unescape_mboxrd` produces, however the input is split.
+        let inputs: &[&[u8]] = &[
+            b"From a@b Thu Jan 01\nSubject: x\n\nbody\n",
+            b"Subject: x\n\n>From quoted\n>>From double\nFrom plain\n\n",
+            b"Subject: x\n\nline\n\n\n",
+            b"Subject: x\n\nno newline at end",
+            b"Subject: x\r\n\r\n>From crlf\r\n\r\n",
+            b"\xEF\xBB\xBFSubject: bom\n\n>From after bom\n\n",
+            b">From at very start\n\n",
+            b"Subject: x\n\n>From split",
+        ];
+        for input in inputs {
+            let expected = unescape_mboxrd(input);
+            for chunk in 1..=input.len().max(1) {
+                let mut unescaper = MboxrdUnescaper::new();
+                let mut out = Vec::new();
+                for piece in input.chunks(chunk) {
+                    unescaper.push(piece, &mut out);
+                }
+                unescaper.finish(&mut out);
+                assert_eq!(
+                    out, expected,
+                    "chunk={chunk} input={input:?}"
+                );
+            }
+        }
     }
 }

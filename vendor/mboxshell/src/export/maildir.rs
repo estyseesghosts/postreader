@@ -140,6 +140,77 @@ fn create_unique(
     }
 }
 
+/// A streaming Maildir writer for one export job.
+///
+/// Creates `cur/`, `new/` and `tmp/` once, then writes each message to
+/// `tmp/` and renames it into `cur/` (the Maildir delivery protocol), so a
+/// reader never sees a half-written file. Uses the same unique-name and
+/// flag rules as [`export_maildir`].
+pub struct MaildirWriter {
+    dir: PathBuf,
+    pid: u32,
+    run: u128,
+    seq: u64,
+}
+
+impl MaildirWriter {
+    /// Create the Maildir at `dir`, making `cur/`, `new/` and `tmp/`.
+    pub fn new(dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        for sub in ["cur", "new", "tmp"] {
+            crate::fsutil::create_dir_no_follow(&dir.join(sub))?;
+        }
+        let pid = std::process::id();
+        // When this writer started, in microseconds: two exports into the
+        // same Maildir never share a name.
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0);
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            pid,
+            run,
+            seq: 0,
+        })
+    }
+
+    /// Write one message. `f` receives the open `tmp/` file to write the raw
+    /// message bytes into; on success the file is renamed into `cur/` with
+    /// `flags` and the message's date as its mtime.
+    pub fn write_message(
+        &mut self,
+        entry: &MailEntry,
+        flags: &str,
+        f: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        // `time.MusecPpidQn.host`: the message date keeps a name-sorted
+        // listing in date order; run time + pid + sequence make it unique.
+        let unique = format!(
+            "{}.M{run}P{pid}Q{seq}.mboxshell",
+            entry.date.timestamp().max(0),
+            run = self.run,
+            pid = self.pid,
+            seq = self.seq,
+        );
+        self.seq += 1;
+        let (tmp_path, mut file) = create_unique(&self.dir, &unique, flags)?;
+        if let Err(e) = f(&mut file) {
+            // Do not leave a cut-short message behind in `tmp/`.
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        // Many clients sort by file time; make it the message date.
+        if let Some(when) = system_time(entry.date.timestamp()) {
+            let _ = file.set_modified(when);
+        }
+        drop(file);
+        std::fs::rename(&tmp_path, final_path(&self.dir, &tmp_path, flags))?;
+        Ok(())
+    }
+}
+
 /// Maildir info flags for a message, in the ASCII order the spec requires.
 ///
 /// - `Status: R` (read) → `S` (seen)
@@ -150,7 +221,7 @@ fn create_unique(
 ///
 /// Gmail/Takeout mailboxes carry no `Status:` but label messages
 /// `Opened`/`Unread` and `Starred`; those map to `S` and `F`.
-fn maildir_flags(message: &[u8], labels: &[String]) -> String {
+pub fn maildir_flags(message: &[u8], labels: &[String]) -> String {
     let status = header_value(message, "status").unwrap_or_default();
     let x_status = header_value(message, "x-status").unwrap_or_default();
     let has_label = |name: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(name));
@@ -218,6 +289,65 @@ mod tests {
             "FS"
         );
         assert_eq!(maildir_flags(msg, &labels(&["Inbox", "Unread"])), "");
+    }
+
+    #[test]
+    fn test_maildir_writer_writes_one_clean_file() {
+        use crate::model::address::EmailAddress;
+        use chrono::TimeZone;
+        use std::io::Write;
+        let entry = MailEntry {
+            offset: 0,
+            length: 0,
+            date: chrono::Utc.with_ymd_and_hms(2024, 1, 4, 10, 0, 0).unwrap(),
+            from: EmailAddress {
+                display_name: String::new(),
+                address: "a@b".to_string(),
+            },
+            to: vec![],
+            cc: vec![],
+            subject: "A".to_string(),
+            message_id: "<a@b>".to_string(),
+            in_reply_to: None,
+            references: vec![],
+            has_attachments: false,
+            content_type: "text/plain".to_string(),
+            text_size: 1,
+            labels: vec![],
+            sequence: 0,
+            thread_id: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let maildir = dir.path().join("Maildir");
+        let mut writer = MaildirWriter::new(&maildir).unwrap();
+        let raw = b"Status: RO\nSubject: A\n\nFrom here\nbody\n";
+        let flags = maildir_flags(raw, &entry.labels);
+        writer
+            .write_message(&entry, &flags, |file| file.write_all(raw))
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_dir(maildir.join("tmp")).unwrap().count(),
+            0,
+            "no half-written file may remain in tmp/"
+        );
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(maildir.join("cur"))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(files.len(), 1, "exactly one message must be delivered");
+        let (name, body) = files.pop().unwrap();
+        assert!(
+            name.ends_with(&format!("{INFO_SEPARATOR}2,S")),
+            "flags must be carried in the name: {name}"
+        );
+        assert_eq!(body, raw, "the message bytes must be written unchanged");
     }
 
     #[test]

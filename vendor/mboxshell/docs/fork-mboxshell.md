@@ -11,9 +11,10 @@ against. It is a small, reviewable patch on top of upstream 1.4.2.
   longer available upstream; `3abe7dcd` is the upstream 1.4.2 commit and
   matches the version in Postreader's `Cargo.lock` and the ref Postreader's CI
   checks out.
-- **Fork code HEAD:** `644743abfa112da8dc70efa70451f09b27d411b8`
+- **Fork code HEAD:** `275440b53e6eb526e80671f9a4416c3969cd4ddf`
   (the `fork: document the Postreader patch` commit that adds this file sits
-  directly on top of it).
+  directly on top of the code; the tip of `postreader-headless` is that
+  documentation commit).
 
 ## The three changes
 
@@ -51,6 +52,19 @@ physical line; `parse_headers_scanned` keeps its signature and behaviour, and
 `parse_headers_scanned_cancelable` returns `MboxError::Cancelled` as soon as
 the predicate is true. The predicate is `&dyn Fn() -> bool`, matching
 Postreader's call sites.
+
+### 4. The export building blocks are public
+
+Postreader drives each export format itself on a bounded worker, so it needs
+the per-message helpers rather than the batch `export_*` functions. The
+helpers (`write_attachment`, `FolderNaming::file_stem`, `maildir_flags`,
+`eml_filename`, `skip_from_line`, `unescape_mboxrd`,
+`reencode_message_as_qp`, `separator_padding`, `sanitize_header_value`) are
+now public, and three streaming types are added: `csv::CsvWriter`,
+`maildir::MaildirWriter` and `eml::MboxrdUnescaper`, plus
+`html::InlineImages::from_raw`. Each matches the behaviour of its batch
+counterpart; the streaming unescaper is tested against `unescape_mboxrd` for
+every chunk size.
 
 ## Public API Postreader relies on
 

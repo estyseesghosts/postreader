@@ -35,7 +35,7 @@ pub fn export_attachment(
 }
 
 /// Write one attachment's bytes under its sanitized name.
-fn write_attachment(filename: &str, data: &[u8], output_dir: &Path) -> std::io::Result<PathBuf> {
+pub fn write_attachment(filename: &str, data: &[u8], output_dir: &Path) -> std::io::Result<PathBuf> {
     let filename = sanitize_attachment_filename(filename, 150);
     // Never overwrite: a counter is appended while the name is taken.
     write_unique(&output_dir.join(filename), data)
@@ -158,7 +158,7 @@ impl FolderNaming {
     /// File name stem for an exported message: the folder's number under
     /// sequence naming, so `0007.html` goes with folder `0007/`. `None`
     /// keeps each exporter's own date-and-subject name.
-    pub(crate) fn file_stem(naming: Option<Self>, entry: &MailEntry) -> Option<String> {
+    pub fn file_stem(naming: Option<Self>, entry: &MailEntry) -> Option<String> {
         match naming {
             Some(n @ FolderNaming::Sequence { .. }) => Some(n.folder_name(entry)),
             _ => None,

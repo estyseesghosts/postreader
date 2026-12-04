@@ -183,6 +183,91 @@ fn csv_escape(value: &str, sep: char) -> String {
     }
 }
 
+/// A streaming CSV writer for one export job.
+///
+/// Writes the same columns and escaping as [`export_csv`], but one row at a
+/// time, so a bounded export never holds the whole selection in memory.
+/// `include_snippet` adds a trailing `Snippet` column (filled from the
+/// `snippet` argument of [`write_row`](Self::write_row)); sequence `naming`
+/// adds a trailing `File` column.
+pub struct CsvWriter<W: Write> {
+    writer: W,
+    sep: char,
+    include_snippet: bool,
+    naming: Option<FolderNaming>,
+}
+
+impl<W: Write> CsvWriter<W> {
+    /// Create a writer over `writer`. Call
+    /// [`write_header`](Self::write_header) before the first
+    /// [`write_row`](Self::write_row).
+    pub fn new(writer: W, sep: char, include_snippet: bool, naming: Option<FolderNaming>) -> Self {
+        Self {
+            writer,
+            sep,
+            include_snippet,
+            naming: naming.filter(|n| matches!(n, FolderNaming::Sequence { .. })),
+        }
+    }
+
+    /// Write the UTF-8 BOM (for Excel) and the header row.
+    pub fn write_header(&mut self) -> std::io::Result<()> {
+        self.writer.write_all(&[0xEF, 0xBB, 0xBF])?;
+        let mut columns = vec![
+            "Date",
+            "From",
+            "To",
+            "CC",
+            "Subject",
+            "Size",
+            "Has_Attachments",
+            "Labels",
+            "Message_ID",
+        ];
+        if self.include_snippet {
+            columns.push("Snippet");
+        }
+        if self.naming.is_some() {
+            columns.push("File");
+        }
+        writeln!(self.writer, "{}", columns.join(&self.sep.to_string()))
+    }
+
+    /// Write one message row. `snippet` is used only when the writer was built
+    /// with `include_snippet`.
+    pub fn write_row(&mut self, entry: &MailEntry, snippet: Option<&str>) -> std::io::Result<()> {
+        let date = entry.date.format("%Y-%m-%d %H:%M:%S").to_string();
+        let from = format!("{} <{}>", entry.from.display_name, entry.from.address);
+        let to_str = join_guarded(entry.to.iter().map(format_address));
+        let cc_str = join_guarded(entry.cc.iter().map(format_address));
+        let labels = join_guarded(entry.labels.iter().cloned());
+
+        let mut fields = vec![
+            csv_escape(&date, self.sep),
+            csv_escape(&from, self.sep),
+            csv_escape(&to_str, self.sep),
+            csv_escape(&cc_str, self.sep),
+            csv_escape(&entry.subject, self.sep),
+            entry.length.to_string(),
+            entry.has_attachments.to_string(),
+            csv_escape(&labels, self.sep),
+            csv_escape(&entry.message_id, self.sep),
+        ];
+        if self.include_snippet {
+            fields.push(csv_escape(snippet.unwrap_or(""), self.sep));
+        }
+        if let Some(stem) = FolderNaming::file_stem(self.naming, entry) {
+            fields.push(csv_escape(&stem, self.sep));
+        }
+        writeln!(self.writer, "{}", fields.join(&self.sep.to_string()))
+    }
+
+    /// Flush the underlying writer.
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +403,52 @@ mod tests {
         assert_eq!(
             text.trim_start_matches('\u{feff}').trim_end(),
             "Date\tFrom\tTo\tCC\tSubject\tSize\tHas_Attachments\tLabels\tMessage_ID"
+        );
+    }
+
+    #[test]
+    fn test_csv_writer_matches_export_csv() {
+        use crate::model::address::EmailAddress;
+        use chrono::TimeZone;
+        let addr = |name: &str, address: &str| EmailAddress {
+            display_name: name.to_string(),
+            address: address.to_string(),
+        };
+        let entry = MailEntry {
+            offset: 0,
+            length: 10,
+            date: chrono::Utc.with_ymd_and_hms(2024, 1, 4, 9, 0, 0).unwrap(),
+            from: addr("-cmd", "e@x"),
+            to: vec![addr("Ana", "a@x")],
+            cc: vec![],
+            subject: "Hi; there, you".to_string(),
+            message_id: "<m@x>".to_string(),
+            in_reply_to: None,
+            references: vec![],
+            has_attachments: false,
+            content_type: "text/plain".to_string(),
+            text_size: 1,
+            labels: vec!["Inbox".to_string()],
+            sequence: 0,
+            thread_id: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let batch = dir.path().join("batch.csv");
+        export_csv(&[&entry], &batch, None).unwrap();
+        let expected = std::fs::read(&batch).unwrap();
+
+        let streamed = dir.path().join("streamed.csv");
+        let file = std::fs::File::create(&streamed).unwrap();
+        let mut writer = CsvWriter::new(std::io::BufWriter::new(file), ',', false, None);
+        writer.write_header().unwrap();
+        writer.write_row(&entry, None).unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(
+            std::fs::read(&streamed).unwrap(),
+            expected,
+            "the streaming writer must match export_csv byte for byte"
         );
     }
 }
