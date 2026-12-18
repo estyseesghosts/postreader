@@ -65,9 +65,11 @@ features, no import and no synchronization.
 - Silvestris lives at `..\..\silvestris-fidelity-main`. Only additive,
   generic changes belong there, gated by its own rules. Do not revert or
   reformat unrelated work in that checkout.
-- The mboxShell fork lives at `..\mboxshell`. Its TUI and CLI must keep
-  building with their default features; the headless backend must build with
-  no default features.
+- The mboxShell fork is vendored in-tree at `vendor/mboxshell`; that copy is
+  what the workspace builds against. Fork development happens in the fork
+  repository, checked out separately at `..\mboxshell`. Its TUI and CLI must
+  keep building with their default features; the headless backend must build
+  with no default features.
 - Retain the MIT notices. Record fork revisions in `docs/dependencies.md`.
 
 ## Git
@@ -84,11 +86,11 @@ slices; do not mix formatting-only commits with behaviour changes.
 ## Verify
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --release -p mbox-desktop
+cargo xtask check
 ```
+
+`check` runs every gate in order. Each one also runs alone: `fmt`, `style`,
+`clippy`, `doc`, `test`, `headless`.
 
 A green build is not proof of a working viewer: exercise the headless archive
 tests, the state-machine tests and, where possible, the native window.

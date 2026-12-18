@@ -4,7 +4,7 @@ Status: plan, not yet executed
 Target: a Linux machine with a working Rust/rustup install and Git
 Goal (and the ONLY goal): recreate the mboxShell fork that Postreader depends on, put it
 somewhere it cannot be lost again, and get `cargo build -p mbox-desktop`, `cargo test
---workspace` and `scripts/check-headless.sh` passing on Linux.
+--workspace` and `cargo xtask headless` passing on Linux.
 
 Out of scope (do NOT do these, even if you notice problems):
 - Any Postreader feature work, refactoring or bug fixing not required to compile.
@@ -274,7 +274,7 @@ task must finish before any code is written.
   `clap_mangen`, `indicatif`, `tracing-subscriber`, `tracing-appender`, `ratatui`,
   `crossterm` and `signal-hook` are unconditional dependencies.
 - `src/lib.rs` line 17 is `pub mod tui;`.
-- Postreader's `scripts/check-headless.sh` forbids ratatui, crossterm, clap, indicatif,
+- Postreader's headless gate (`cargo xtask headless`) forbids ratatui, crossterm, clap, indicatif,
   clap_complete, clap_mangen, tracing-appender and signal-hook in the desktop graph.
 - `docs/dependencies.md` requires that "the CLI and TUI keep their default feature
   behaviour", meaning plain `cargo build` / `cargo install` behaves exactly as upstream.
@@ -364,7 +364,7 @@ task must finish before any code is written.
 
 ### Avoidables
 - Making `humansize`, `unicode-width`, `html2text` or any crate *not* named by
-  `check-headless.sh` optional. That is scope creep, and those crates are not
+  the headless gate optional. That is scope creep, and those crates are not
   terminal-specific.
 - `#[cfg(not(...))]` stub implementations, or duplicating functions per feature.
 - Changing any dependency version or feature list.
@@ -654,7 +654,7 @@ cargo fmt --check
 2. Run these in order, stopping at the first failure:
 ```sh
    cargo build -p mbox-desktop
-   sh scripts/check-headless.sh
+   cargo xtask headless
    cargo test --workspace
    cargo clippy --workspace --all-targets -- -D warnings
    cargo fmt --all --check
@@ -677,7 +677,7 @@ cargo fmt --check
 - `--no-verify`, disabling the headless script, or `#[allow]` attributes.
 
 ### Regression traps
-- `check-headless.sh` uses `--edges normal`. Dev-dependencies are excluded on purpose, so
+- The headless gate uses `--edges normal`. Dev-dependencies are excluded on purpose, so
   don't "fix" it.
 - A green `cargo build` with the headless script failing means the fork is wrong. Do not
   stop there.
@@ -726,7 +726,7 @@ Tick every line and paste the evidence into the log:
       `src/lib.rs`, `src/threading.rs` (rename), `src/tui/mod.rs` and any TUI import lines,
       `src/parser/mbox.rs`, class-(b) `cfg` lines from Task 4, `docs/fork-mboxshell.md`.
       **Anything else must be explained in the log or reverted.**
-- [ ] Postreader: build, `check-headless.sh`, workspace tests, clippy, fmt and release
+- [ ] Postreader: build, `cargo xtask headless`, workspace tests, clippy, fmt and release
       build all pass on Linux.
 - [ ] `docs/fork-mboxshell.md` is present in both repositories, and its hashes equal the
       current fork HEAD.

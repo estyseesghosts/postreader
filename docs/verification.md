@@ -6,8 +6,11 @@ claim that a green build proves the native window behaves correctly.
 
 ## Environment
 
-- Host: Windows, `x86_64-pc-windows-gnu`, Rust 1.98 toolchain from
-  `rust-toolchain.toml`.
+- Host (current): Linux, Fedora, `x86_64-unknown-linux-gnu`, Rust 1.98.1 from
+  `rust-toolchain.toml`. The workspace builds and its tests pass here.
+- Host (historical, 0.0.1 measurement): Windows,
+  `x86_64-pc-windows-gnu`, Rust 1.98 toolchain from `rust-toolchain.toml`.
+  The build, test and packaging records below were taken there.
 - Silvestris: `47160066f7c4856cebe420598b22784cfa0b3af8` (unchanged).
 - GPUI: Zed `6b720973027999bae402df23d469026f4cced988` (unchanged).
 - mboxShell: path dependency at the revision in `docs/dependencies.md`
@@ -17,11 +20,11 @@ claim that a green build proves the native window behaves correctly.
 
 | Check | Command | Result |
 |---|---|---|
-| Formatting | `cargo fmt --all -- --check` | pass |
+| Formatting | `cargo xtask fmt` | pass (recorded under the old `cargo fmt --all -- --check`; `xtask fmt` runs the same rustfmt check over each workspace member) |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | pass |
 | Tests | `cargo test --workspace` | pass (see counts below) |
 | Release build | `cargo build --release -p mbox-desktop` | pass |
-| Headless dependency graph | `bash scripts/check-headless.sh` | `headless check passed` |
+| Headless dependency graph | `cargo xtask headless` | `headless check passed` (recorded under the old shell script, which ran the same `cargo tree` check; that script is retired) |
 | Portable package | `scripts/package-windows.ps1` | pass, `dist/mbox-desktop-0.0.1-windows-x64.zip` |
 
 Package checks performed by the script and re-inspected:
@@ -109,13 +112,16 @@ ever published. The lane now skips only requests strictly older than the
 stored revision, and a build that is dequeued before the store still runs.
 `tests/window.rs` exercises this through repeated open/search cycles.
 
+## Linux host
+
+0.0.2 is verified on Linux: the desktop crate builds and its tests pass on a
+Fedora host with Rust 1.98.1. The Windows artifact is built by the GitHub
+runner. What was not done: no native window run on Linux. The GUI acceptance
+below was waived on Windows and has not been performed on a Linux display
+either.
+
 ## Not executed
 
-- **Linux build.** No usable Linux environment is available on this host. The
-  WSL distribution is registered but its virtual disk fails to attach, and the
-  Windows host has no Wayland/X11 development packages for a native build.
-  The workspace manifest still enables GPUI's existing Wayland/X11 support;
-  run the plan's Linux build on a Linux machine or CI runner.
 - **Native manual GUI acceptance — waived by the user on 2026-12-01.** The
   user waived the visual four-theme, action-menu, selection/copy and highlight
   pass for this repair. The headless GPUI window tests are the acceptance

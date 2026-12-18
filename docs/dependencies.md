@@ -4,14 +4,15 @@
 
 | Tree | Revision | Use | Licence |
 |---|---|---|---|
-| Silvestris | `47160066f7c4856cebe420598b22784cfa0b3af8` (paged table added in `d331cc4`) | window, controls, views, files | no published licence file in the local checkout; do not redistribute this build until that is resolved |
+| Silvestris | `47160066f7c4856cebe420598b22784cfa0b3af8` (paged table added in `d331cc4`) | window, controls, views, files | private repository (`estyseesghosts/silvestris`, no public URL); no published licence file in the local checkout, so do not redistribute this build until that is resolved |
 | GPUI / gpui_platform | `6b720973027999bae402df23d469026f4cced988` | application runtime, pinned by Silvestris | Apache-2.0 |
-| mboxShell | `3abe7dcd5ce72614c88b16da64eb3a7f63c3c7cd` (recorded `258c6b8` unavailable), fork `estyseesghosts/mboxshell@d773ca974b5690a48bc4467ead105cfe36870c4b` | parser, MIME, query grammar, exporters | MIT |
+| mboxShell | fork `estyseesghosts/mboxshell`, branch `postreader-headless`, commit `d773ca974b5690a48bc4467ead105cfe36870c4b`; upstream base `3abe7dcd5ce72614c88b16da64eb3a7f63c3c7cd` (dcarrero/mboxshell 1.4.2; the recorded `258c6b8` is unavailable) | parser, MIME, query grammar, exporters; vendored at `vendor/mboxshell` | MIT |
 
-The local mboxShell fork is a path dependency during development. Its patch is
+The mboxShell fork is vendored in-tree at `vendor/mboxshell`. Its patch is
 recorded in `docs/fork-mboxshell.md`; the CLI and TUI keep their default
-feature behaviour. Silvestris is also a path dependency so a change to its
-generic paged table and this viewer can be reviewed together.
+feature behaviour. Silvestris is a path dependency, a private repository
+checked out beside the workspace, so a change to its generic paged table and
+this viewer can be reviewed together.
 
 ## Selected direct dependencies
 
@@ -36,4 +37,4 @@ Silvestris revision or its code.
 
 No HTTP, webview, scripting or mail-client crate is present. The release
 dependency graph must not contain `ratatui`, `crossterm` or CLI-only crates;
-`scripts/check-headless.sh` asserts that.
+`cargo xtask headless` asserts that.

@@ -11,12 +11,10 @@ against. It is a small, reviewable patch on top of upstream 1.4.2.
   longer available upstream; `3abe7dcd` is the upstream 1.4.2 commit and
   matches the version in Postreader's `Cargo.lock` and the ref Postreader's CI
   checks out.
-- **Fork code HEAD:** `275440b53e6eb526e80671f9a4416c3969cd4ddf`
-  (the `fork: document the Postreader patch` commit that adds this file sits
-  directly on top of the code; the tip of `postreader-headless` is that
-  documentation commit).
+- **Fork HEAD:** `d773ca974b5690a48bc4467ead105cfe36870c4b`, the tip of the
+  `postreader-headless` branch of `estyseesghosts/mboxshell`.
 
-## The three changes
+## The four changes
 
 ### 1. The TUI and CLI are optional Cargo features
 
@@ -24,7 +22,8 @@ Upstream 1.4.2 depends unconditionally on `ratatui`, `crossterm`,
 `signal-hook`, `clap`, `clap_complete`, `clap_mangen`, `indicatif`,
 `tracing-subscriber` and `tracing-appender`, so the library cannot be built
 without a terminal. Postreader is a headless archive reader and its
-`scripts/check-headless.sh` forbids those crates in the desktop graph.
+headless gate (`cargo xtask headless`) forbids those crates in the desktop
+graph.
 
 The nine crates are now `optional = true`, behind two features that are both
 on by default (`default = ["cli", "tui"]`), so plain `cargo build` and
@@ -120,6 +119,6 @@ git rebase upstream/main
 
 **Warning:** a rebase changes the parser behaviour Postreader was tested
 against. Re-run Postreader's full verification (`cargo test --workspace`,
-`scripts/check-headless.sh`, the native smoke test) before shipping, and update
+`cargo xtask headless`, the native smoke test) before shipping, and update
 the base hash and fork HEAD in this file and in Postreader's
 `docs/dependencies.md`.

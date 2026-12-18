@@ -1,8 +1,7 @@
 # mbox-desktop
 
 A native MBOX archive reader for Windows and Linux, built on
-[Silvestris](https://github.com/estyseesghosts/silvestris) and the backend of
-[mboxShell](https://github.com/dcarrero/mboxshell).
+Silvestris and the backend of [mboxShell](https://github.com/dcarrero/mboxshell).
 
 It opens an existing MBOX in place and lets you browse, search, sort, thread,
 bookmark and export its messages. It is not a mail client: there are no
@@ -30,17 +29,22 @@ every archive-facing mboxShell capability to its GUI route.
 
 ## Build
 
-The workspace expects two sibling checkouts:
+The workspace expects one sibling checkout, Silvestris, a private
+repository checked out next to the workspace:
 
 ```text
-..\mboxshell                     the audited fork
 ..\..\silvestris-fidelity-main   Silvestris at the pinned revision
 ```
 
+mboxShell is vendored in-tree at `vendor/mboxshell`.
+
 ```sh
 cargo build --release -p mbox-desktop
-cargo test --workspace
+cargo xtask check
 ```
+
+`cargo xtask check` runs every gate in order: `fmt`, `style`, `clippy`, `doc`,
+`test` and `headless`. Each gate also runs alone, for example `cargo xtask test`.
 
 Rust 1.98.1 is pinned in `rust-toolchain.toml`. Windows uses the GNU host.
 GPUI is pinned to Zed `6b720973027999bae402df23d469026f4cced988`, the revision
@@ -61,6 +65,13 @@ The build is portable: no installer and no registry entries. It needs 64-bit
 Windows 10 or 11 with DirectX 11 and DirectComposition, which GPUI requires.
 Settings live under `%APPDATA%\mbox-desktop`, the index under
 `%LOCALAPPDATA%\mbox-desktop\index`, and the source archive is never modified.
+
+## Linux package
+
+Releases now include a Linux x64 archive next to the Windows zip. On Linux
+the settings live in `~/.config/mbox-desktop/settings.json` and the index
+cache in `~/.cache/mbox-desktop/index`, the platform config and cache
+directories. `packaging/README-LINUX.txt` covers the archive contents.
 
 ## Usage
 
