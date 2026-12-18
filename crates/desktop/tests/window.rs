@@ -470,6 +470,12 @@ fn exporting_through_the_window_writes_the_chosen_format() {
     cx.update(|window, _: &mut App| window.refresh());
     cx.run_until_parked();
     assert!(wait_for_rows(&view, cx, 3), "the archive opened");
+    // The row count arrives with the first page, but the export scope needs
+    // the published view. Keep draining until the list is actually drawn.
+    assert!(
+        wait_for_row(&view, cx, "table-row-0"),
+        "the view was published"
+    );
 
     let destination = fixture.dir.path().join("messages.csv");
     view.update(cx, |view, cx| {
