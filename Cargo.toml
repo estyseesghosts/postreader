@@ -4,10 +4,17 @@ members = [
     "crates/archive",
     "crates/viewer",
     "crates/desktop",
+    "xtask",
 ]
+# The vendored mboxShell fork is third-party code we do not reformat or
+# document. Excluding it keeps workspace-wide commands such as
+# `doc --workspace` from walking into it; it still builds as a path
+# dependency. Note that `cargo fmt --all` follows local path
+# dependencies regardless, so formatting it must be skipped explicitly.
+exclude = ["vendor/mboxshell"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 rust-version = "1.98"
 authors = ["terezi <jules@foxtails.me>"]
@@ -48,6 +55,11 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 sha2 = "0.10"
 thiserror = "2"
 anyhow = "1"
+walkdir = "2"
+# The style gate parses Rust with syn, and proc-macro2's span locations turn
+# parsed spans into one-based lines and columns for the findings.
+syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "5"
