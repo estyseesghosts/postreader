@@ -66,6 +66,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Message formats the desktop can write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExportFormat {
     /// One RFC 5322 file per message.
     Eml,
@@ -121,6 +122,7 @@ impl ExportFormat {
 
 /// How exported files are named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ExportNaming {
     /// Date, sender and subject, the terminal tool's `dts`.
     #[default]
@@ -231,6 +233,7 @@ impl Default for ExportOptions {
 /// happens to be showing: an export covers the whole result set even when the
 /// window has only drawn the first page.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExportScope {
     /// Exactly these messages, in this order.
     Selected(Vec<u64>),
@@ -697,7 +700,13 @@ impl Sink {
                 directory,
                 naming,
                 quoted_printable,
-            } => write_eml(source, &entry, directory, *naming, *quoted_printable),
+            } => {
+                if *quoted_printable {
+                    write_eml_quoted_printable_file(source, &entry, directory, *naming)
+                } else {
+                    write_eml(source, &entry, directory, *naming)
+                }
+            }
             Self::Csv {
                 writer,
                 destination,
@@ -785,12 +794,38 @@ impl Sink {
     }
 }
 
+/// Write one message as EML, with its source bytes unescaped.
 fn write_eml(
     source: &mut SourceReader,
     entry: &MailEntry,
     directory: &Path,
     naming: FolderNaming,
-    quoted_printable: bool,
+) -> std::result::Result<u64, WriteError> {
+    write_eml_file(entry, directory, naming, |created, writer| {
+        let mut reader = source.message(entry).map_err(WriteError::Fatal)?;
+        let mut buffer = vec![0u8; COPY_BLOCK];
+        stream_unescaped(&mut reader, writer, &mut buffer).map_err(|error| fatal(created, error))
+    })
+}
+
+/// Write one message as EML, re-encoding its text parts as quoted-printable.
+fn write_eml_quoted_printable_file(
+    source: &mut SourceReader,
+    entry: &MailEntry,
+    directory: &Path,
+    naming: FolderNaming,
+) -> std::result::Result<u64, WriteError> {
+    write_eml_file(entry, directory, naming, |_, writer| {
+        write_eml_quoted_printable(source, entry, writer)
+    })
+}
+
+/// Create a unique EML file, let `write` fill it, and discard it on failure.
+fn write_eml_file(
+    entry: &MailEntry,
+    directory: &Path,
+    naming: FolderNaming,
+    write: impl FnOnce(&Path, &mut BufWriter<File>) -> std::result::Result<u64, WriteError>,
 ) -> std::result::Result<u64, WriteError> {
     let file_name = match FolderNaming::file_stem(Some(naming), entry) {
         Some(stem) => format!("{stem}.eml"),
@@ -801,14 +836,7 @@ fn write_eml(
         mboxshell::fsutil::create_unique(&target).map_err(|error| fatal(&target, error))?;
     let mut writer = BufWriter::new(file);
 
-    let result = if quoted_printable {
-        write_eml_quoted_printable(source, entry, &mut writer)
-    } else {
-        let mut reader = source.message(entry).map_err(WriteError::Fatal)?;
-        let mut buffer = vec![0u8; COPY_BLOCK];
-        stream_unescaped(&mut reader, &mut writer, &mut buffer)
-            .map_err(|error| fatal(&created, error))
-    };
+    let result = write(&created, &mut writer);
 
     let bytes = match result {
         Ok(bytes) => bytes,

@@ -118,6 +118,7 @@ pub struct OpenedArchive {
 
 /// A result or state change from a worker lane.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ServiceEvent {
     /// The archive opened and its index is ready.
     Opened(OpenedArchive),
@@ -328,6 +329,7 @@ impl LatestWins {
 
 /// The explicit application lifecycle.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum Lifecycle {
     /// No archive is open.
     #[default]
@@ -543,6 +545,7 @@ impl SessionState {
 
 /// Whether a command was accepted by a lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Submit {
     /// Queued for the lane.
     Accepted,

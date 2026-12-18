@@ -169,14 +169,16 @@ fn build_into(
 
     let transaction = database.begin_write()?;
     {
-        let mut messages = transaction.open_table(schema::MESSAGES)?;
-        let mut entries = transaction.open_table(schema::ENTRIES)?;
-        let mut by_date = transaction.open_multimap_table(schema::BY_DATE)?;
-        let mut by_size = transaction.open_multimap_table(schema::BY_SIZE)?;
-        let mut by_from = transaction.open_multimap_table(schema::BY_FROM)?;
-        let mut by_subject = transaction.open_multimap_table(schema::BY_SUBJECT)?;
-        let mut labels = transaction.open_multimap_table(schema::LABELS)?;
-        let mut ids = transaction.open_multimap_table(schema::IDS)?;
+        let mut tables = IndexTables {
+            messages: transaction.open_table(schema::MESSAGES)?,
+            entries: transaction.open_table(schema::ENTRIES)?,
+            by_date: transaction.open_multimap_table(schema::BY_DATE)?,
+            by_size: transaction.open_multimap_table(schema::BY_SIZE)?,
+            by_from: transaction.open_multimap_table(schema::BY_FROM)?,
+            by_subject: transaction.open_multimap_table(schema::BY_SUBJECT)?,
+            labels: transaction.open_multimap_table(schema::LABELS)?,
+            ids: transaction.open_multimap_table(schema::IDS)?,
+        };
 
         let stats = std::cell::RefCell::new(BuildStats::default());
         let progress = std::cell::RefCell::new(progress);
@@ -207,17 +209,7 @@ fn build_into(
                         return true;
                     }
                 };
-                match store_entry(
-                    &entry,
-                    &mut messages,
-                    &mut entries,
-                    &mut by_date,
-                    &mut by_size,
-                    &mut by_from,
-                    &mut by_subject,
-                    &mut labels,
-                    &mut ids,
-                ) {
+                match store_entry(&entry, &mut tables) {
                     Ok(()) => {
                         stats.written += 1;
                         if entry.has_attachments {
@@ -301,18 +293,22 @@ fn build_into(
     Ok(())
 }
 
+/// Every index table one message is written into, opened on one transaction.
+struct IndexTables<'txn> {
+    messages: redb::Table<'txn, u64, &'static [u8]>,
+    entries: redb::Table<'txn, u64, &'static [u8]>,
+    by_date: redb::MultimapTable<'txn, i64, u64>,
+    by_size: redb::MultimapTable<'txn, u64, u64>,
+    by_from: redb::MultimapTable<'txn, &'static str, u64>,
+    by_subject: redb::MultimapTable<'txn, &'static str, u64>,
+    labels: redb::MultimapTable<'txn, &'static str, u64>,
+    ids: redb::MultimapTable<'txn, &'static str, u64>,
+}
+
 /// Insert one message into every table that indexes it.
-#[allow(clippy::too_many_arguments)]
 fn store_entry(
     entry: &mboxshell::model::mail::MailEntry,
-    messages: &mut redb::Table<'_, u64, &[u8]>,
-    entries: &mut redb::Table<'_, u64, &[u8]>,
-    by_date: &mut redb::MultimapTable<'_, i64, u64>,
-    by_size: &mut redb::MultimapTable<'_, u64, u64>,
-    by_from: &mut redb::MultimapTable<'_, &str, u64>,
-    by_subject: &mut redb::MultimapTable<'_, &str, u64>,
-    labels: &mut redb::MultimapTable<'_, &str, u64>,
-    ids: &mut redb::MultimapTable<'_, &str, u64>,
+    tables: &mut IndexTables<'_>,
 ) -> Result<()> {
     let row = StoredRow::from_entry(entry);
     let row_bytes = postcard::to_allocvec(&row).map_err(|error| {
@@ -322,17 +318,19 @@ fn store_entry(
         ArchiveError::Unsupported(format!("cannot encode message metadata: {error}"))
     })?;
     let sequence = entry.sequence;
-    messages.insert(sequence, row_bytes.as_slice())?;
-    entries.insert(sequence, entry_bytes.as_slice())?;
-    by_date.insert(entry.date.timestamp(), sequence)?;
-    by_size.insert(entry.length, sequence)?;
-    by_from.insert(row.from_key.as_str(), sequence)?;
-    by_subject.insert(row.subject_key.as_str(), sequence)?;
+    tables.messages.insert(sequence, row_bytes.as_slice())?;
+    tables.entries.insert(sequence, entry_bytes.as_slice())?;
+    tables.by_date.insert(entry.date.timestamp(), sequence)?;
+    tables.by_size.insert(entry.length, sequence)?;
+    tables.by_from.insert(row.from_key.as_str(), sequence)?;
+    tables
+        .by_subject
+        .insert(row.subject_key.as_str(), sequence)?;
     for label in &entry.labels {
-        labels.insert(label.as_str(), sequence)?;
+        tables.labels.insert(label.as_str(), sequence)?;
     }
     if !entry.message_id.trim().is_empty() {
-        ids.insert(entry.message_id.as_str(), sequence)?;
+        tables.ids.insert(entry.message_id.as_str(), sequence)?;
     }
     Ok(())
 }

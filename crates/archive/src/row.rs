@@ -13,6 +13,7 @@ use crate::identity::MessageId;
 
 /// Which typed column a view is ordered by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SortKey {
     /// Message date.
     Date,
@@ -49,6 +50,7 @@ impl SortKey {
 
 /// Sort direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Direction {
     /// Smallest or oldest first.
     Ascending,
@@ -85,6 +87,7 @@ impl Direction {
 
 /// How a view result was produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ViewKind {
     /// Every message in the archive.
     All,
