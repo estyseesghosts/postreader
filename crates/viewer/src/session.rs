@@ -45,6 +45,7 @@ pub const PUMP_EVENTS: usize = 64;
 
 /// A session command that could not be started.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SessionError {
     /// The worker lanes could not be spawned.
     #[error("the archive workers could not start: {0}")]
@@ -65,6 +66,7 @@ pub enum SessionError {
 
 /// One worker event the window may apply.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SessionUpdate {
     /// The archive opened and its index is ready.
     Opened(OpenedArchive),
@@ -184,6 +186,8 @@ fn progress_line(progress: &Progress) -> String {
         mbox_archive::JobKind::Exporting => "Exporting",
         mbox_archive::JobKind::Merging => "Merging",
         mbox_archive::JobKind::Statistics => "Statistics",
+        // A future job kind still has a truthful generic label.
+        _ => "Working",
     };
     match progress.total {
         Some(total) if total > 0 => {
@@ -587,6 +591,10 @@ impl ArchiveSession {
             Submit::Accepted => Ok(()),
             Submit::Busy => Err(SessionError::Busy),
             Submit::Closed | Submit::Stale => Err(SessionError::Closed),
+            // A variant added later is not known to be accepted. Report it
+            // as the recoverable failure instead of claiming the command
+            // landed or that the worker is gone.
+            _ => Err(SessionError::Busy),
         }
     }
 }

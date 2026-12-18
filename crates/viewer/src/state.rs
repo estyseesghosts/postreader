@@ -8,6 +8,7 @@ use mbox_archive::ViewSpec;
 
 /// What the window is showing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ArchiveState {
     /// Nothing is open.
     #[default]
