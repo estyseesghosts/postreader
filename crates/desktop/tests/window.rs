@@ -504,16 +504,28 @@ fn exporting_through_the_window_writes_the_chosen_format() {
     let csv = std::fs::read_to_string(&destination).expect("csv");
     assert!(csv.lines().count() >= 4, "one header and three messages");
 
-    // The Export sheet renders a frozen description and a run button.
+    // The Export sheet renders a frozen description and a run button. The
+    // sheet is registered immediately but its content is laid out on a later
+    // frame, so keep drawing until the run button has bounds.
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.open_export(ExportKind::Results, window, cx);
         });
     });
-    cx.run_until_parked();
+    let deadline = Instant::now() + DEADLINE;
+    let mut on_screen = false;
+    while Instant::now() < deadline {
+        draw(cx);
+        if cx.debug_bounds("export-run").is_some() {
+            on_screen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = cx.read(|cx| view.read(cx).status().to_owned());
     assert!(
-        cx.debug_bounds("export-run").is_some(),
-        "the export sheet is on screen"
+        on_screen,
+        "the export sheet is on screen (status: {status})"
     );
 }
 
