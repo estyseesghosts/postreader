@@ -35,7 +35,11 @@ pub fn export_attachment(
 }
 
 /// Write one attachment's bytes under its sanitized name.
-pub fn write_attachment(filename: &str, data: &[u8], output_dir: &Path) -> std::io::Result<PathBuf> {
+pub fn write_attachment(
+    filename: &str,
+    data: &[u8],
+    output_dir: &Path,
+) -> std::io::Result<PathBuf> {
     let filename = sanitize_attachment_filename(filename, 150);
     // Never overwrite: a counter is appended while the name is taken.
     write_unique(&output_dir.join(filename), data)

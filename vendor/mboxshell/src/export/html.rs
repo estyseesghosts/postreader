@@ -68,10 +68,9 @@ impl InlineImages {
             .html
             .as_deref()
             .is_some_and(|h| h.to_ascii_lowercase().contains("cid:"));
-        let has_candidate = body
-            .attachments
-            .iter()
-            .any(|a| a.content_id.is_some() && a.content_type.to_ascii_lowercase().starts_with("image/"));
+        let has_candidate = body.attachments.iter().any(|a| {
+            a.content_id.is_some() && a.content_type.to_ascii_lowercase().starts_with("image/")
+        });
         if !refers_to_cid || !has_candidate {
             return Ok(Self::default());
         }

@@ -1327,7 +1327,10 @@ JVBERi0=\n\
             matches!(&result, Err(MboxError::Cancelled)),
             "a flag set in the callback must abort on the next line, got {result:?}"
         );
-        assert_eq!(calls, 1, "exactly the message that set the flag is delivered");
+        assert_eq!(
+            calls, 1,
+            "exactly the message that set the flag is delivered"
+        );
     }
 
     #[test]

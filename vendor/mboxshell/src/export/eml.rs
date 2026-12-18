@@ -1112,10 +1112,7 @@ mod tests {
                     unescaper.push(piece, &mut out);
                 }
                 unescaper.finish(&mut out);
-                assert_eq!(
-                    out, expected,
-                    "chunk={chunk} input={input:?}"
-                );
+                assert_eq!(out, expected, "chunk={chunk} input={input:?}");
             }
         }
     }
