@@ -9,12 +9,17 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::div;
-use gpui::prelude::*;
+use gpui::prelude::FluentBuilder;
 use gpui::px;
 use gpui::AnyElement;
+use gpui::AppContext;
 use gpui::Context;
 use gpui::Entity;
 use gpui::EventEmitter;
+use gpui::IntoElement;
+use gpui::ParentElement;
+use gpui::Render;
+use gpui::Styled;
 use gpui::Window;
 use mbox_archive::ExportFormat;
 use mbox_archive::ExportNaming;
@@ -38,6 +43,7 @@ use silvestris::ActiveTheme;
 
 /// What the dialog asks the window to do.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ExportEvent {
     /// Start this export and close the sheet.
     Run {
@@ -93,6 +99,9 @@ impl ExportDialog {
         let naming_index = match naming {
             ExportNaming::DateSubject => 0,
             ExportNaming::Sequence { .. } => 1,
+            // The radio group only has those two entries. An unknown
+            // naming scheme falls back to the default, which is the first.
+            _ => 0,
         };
         let separator = cx.new(|cx| {
             let mut field = TextField::new(window, cx);
@@ -130,6 +139,9 @@ impl ExportDialog {
             ExportFormat::Text => "messages",
             ExportFormat::Html => "messages",
             ExportFormat::Maildir => "Maildir",
+            // An unknown format writes a directory of files, so reuse the
+            // directory-style name instead of claiming a file extension.
+            _ => "messages",
         }
     }
 
@@ -303,6 +315,8 @@ impl ExportDialog {
                     );
             }
             ExportFormat::Text | ExportFormat::Mbox | ExportFormat::Maildir => {}
+            // A format this build does not know has no options to show.
+            _ => {}
         }
         box_column.into_any_element()
     }

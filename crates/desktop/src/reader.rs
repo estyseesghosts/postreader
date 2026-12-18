@@ -9,23 +9,30 @@
 use std::ops::Range;
 
 use gpui::div;
-use gpui::prelude::*;
+use gpui::prelude::FluentBuilder;
 use gpui::px;
 use gpui::AnyElement;
+use gpui::AppContext;
 use gpui::ClipboardItem;
 use gpui::Context;
 use gpui::Entity;
 use gpui::EventEmitter;
 use gpui::FocusHandle;
 use gpui::HighlightStyle;
+use gpui::InteractiveElement;
+use gpui::IntoElement;
 use gpui::KeyDownEvent;
+use gpui::ParentElement;
 use gpui::Pixels;
+use gpui::Render;
 use gpui::SharedString;
+use gpui::Styled;
 use gpui::Subscription;
 use gpui::Window;
 use mbox_archive::preview::AddressView;
 use mbox_archive::preview::AttachmentView;
 use mbox_archive::preview::Preview;
+use mbox_archive::preview::RawPage;
 use mbox_archive::Row;
 use mbox_viewer::format;
 use silvestris::controls::Button;
@@ -50,6 +57,7 @@ const MAX_MATCHES: usize = 5_000;
 
 /// Which representation of the message is shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReaderMode {
     /// Decoded plain text, or text derived from HTML.
     #[default]
@@ -72,6 +80,7 @@ impl ReaderMode {
 
 /// What the reader asks the window to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReaderEvent {
     /// Ask for an attachment folder for one part.
     SaveAttachment {
@@ -264,24 +273,17 @@ impl ReaderView {
     }
 
     /// Append one raw-source page.
-    pub fn append_raw(
-        &mut self,
-        sequence: u64,
-        offset: u64,
-        bytes: Vec<u8>,
-        complete: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn append_raw(&mut self, sequence: u64, page: RawPage, cx: &mut Context<Self>) {
         if self.sequence != Some(sequence) {
             return;
         }
-        if offset == 0 {
+        if page.offset == 0 {
             self.raw_bytes.clear();
         }
         let room = RAW_LIMIT.saturating_sub(self.raw_bytes.len());
-        let keep = bytes.len().min(room);
-        self.raw_bytes.extend_from_slice(&bytes[..keep]);
-        self.raw_complete = complete;
+        let keep = page.bytes.len().min(room);
+        self.raw_bytes.extend_from_slice(&page.bytes[..keep]);
+        self.raw_complete = page.complete;
         self.raw_requested = false;
         self.render_raw(cx);
         cx.notify();

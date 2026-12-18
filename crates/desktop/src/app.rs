@@ -14,19 +14,25 @@ use std::time::Duration;
 
 use gpui::div;
 use gpui::point;
-use gpui::prelude::*;
+use gpui::prelude::FluentBuilder;
 use gpui::px;
 use gpui::size;
 use gpui::AnyElement;
 use gpui::AnyWindowHandle;
 use gpui::App;
+use gpui::AppContext;
 use gpui::Bounds;
 use gpui::Context;
 use gpui::Entity;
 use gpui::ExternalPaths;
 use gpui::FocusHandle;
 use gpui::Focusable;
+use gpui::InteractiveElement;
+use gpui::IntoElement;
+use gpui::ParentElement;
+use gpui::Render;
 use gpui::SharedString;
+use gpui::Styled;
 use gpui::Task;
 use gpui::Window;
 use mbox_archive::preview::ReadOptions;
@@ -211,6 +217,40 @@ impl Scope {
     }
 }
 
+/// How the message list groups its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RowGrouping {
+    /// One row per message, in sort order.
+    Flat,
+    /// Rows grouped into conversation threads.
+    Threaded,
+}
+
+impl RowGrouping {
+    /// Whether rows are grouped into threads.
+    fn is_threaded(self) -> bool {
+        self == Self::Threaded
+    }
+}
+
+/// What a search is allowed to match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SearchScope {
+    /// Every message the archive holds.
+    All,
+    /// Only the messages in the results currently shown.
+    WithinResults,
+}
+
+impl SearchScope {
+    /// Whether the scope is narrowed to the current results.
+    fn is_within(self) -> bool {
+        self == Self::WithinResults
+    }
+}
+
 /// A small identity-set view the window keeps in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnlyList {
@@ -222,6 +262,7 @@ enum OnlyList {
 
 /// Which frozen scope an Export sheet was opened for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExportKind {
     Selected,
     Marked,
@@ -481,12 +522,7 @@ impl AppView {
             before: filter_field(window, cx, "Before 2024-12-31"),
             size: filter_field(window, cx, "Size >1mb"),
         };
-        // The initial tree is one section with one unique row; `replace`
-        // rejects only duplicate or empty ids, which cannot occur here.
-        let sources = cx.new(|cx| {
-            SourceList::new(source_nodes(&[]), cx)
-                .expect("the initial source list has no duplicate row ids")
-        });
+        let sources = cx.new(initial_sources);
         {
             let badge_counts = counts.clone();
             sources.update(cx, |list, cx| {
@@ -939,14 +975,20 @@ impl AppView {
         cx.notify();
     }
 
-    /// Set the search field and run the query. `within` freezes the current
-    /// result view as the search scope. History, commands and tests use this.
-    pub fn run_search(&mut self, query: impl Into<String>, within: bool, cx: &mut Context<Self>) {
+    /// Set the search field and run the query. `SearchScope::WithinResults`
+    /// freezes the current result view as the search scope. History, commands
+    /// and tests use this.
+    pub fn run_search(
+        &mut self,
+        query: impl Into<String>,
+        scope: SearchScope,
+        cx: &mut Context<Self>,
+    ) {
         let query = query.into();
         self.search
             .update(cx, |field, cx| field.set_text(query, cx));
-        self.within_active = within;
-        self.within_view = if within {
+        self.within_active = scope.is_within();
+        self.within_view = if scope.is_within() {
             self.session.view().map(|view| view.id)
         } else {
             None
@@ -991,12 +1033,12 @@ impl AppView {
     }
 
     /// Group or ungroup the list, keeping the query and scope.
-    pub fn set_threaded(&mut self, threaded: bool, cx: &mut Context<Self>) {
-        if self.settings.value().threaded == threaded {
+    pub fn set_threaded(&mut self, grouping: RowGrouping, cx: &mut Context<Self>) {
+        if self.settings.value().threaded == grouping.is_threaded() {
             return;
         }
         self.settings
-            .update(|settings| settings.threaded = threaded);
+            .update(|settings| settings.threaded = grouping.is_threaded());
         self.sync_view_commands(cx);
         self.refresh_view(cx);
     }
@@ -1179,7 +1221,7 @@ impl AppView {
             }
             SessionUpdate::RawPage { sequence, page } => {
                 self.reader.update(cx, |reader, cx| {
-                    reader.append_raw(sequence, page.offset, page.bytes, page.complete, cx);
+                    reader.append_raw(sequence, page, cx);
                 });
                 self.request_next_raw(cx);
             }
@@ -1224,6 +1266,9 @@ impl AppView {
                 self.last_error = Some(message.clone());
                 self.status = message.into();
             }
+            // A worker event this build does not know yet carries no state
+            // the window can apply, so it only needs a repaint.
+            _ => {}
         }
         cx.notify();
     }
@@ -1434,6 +1479,9 @@ impl AppView {
         let direction = match self.direction {
             Direction::Ascending => "ascending",
             Direction::Descending => "descending",
+            // Any other direction still sorts one way or the other; the
+            // generic word names the axis without claiming which end.
+            _ => "sorted",
         };
         let selected = if self.selected_count > 0 {
             format!(", {} selected", self.selected_count)
@@ -1762,7 +1810,12 @@ impl AppView {
         )
         .selected(if self.within_active { "within" } else { "all" })
         .on_select(cx.listener(|view, id: &SharedString, _, cx| {
-            view.set_within_scope(id.as_ref() == "within", cx);
+            let scope = if id.as_ref() == "within" {
+                SearchScope::WithinResults
+            } else {
+                SearchScope::All
+            };
+            view.set_within_scope(scope, cx);
         }));
         let run = Button::new("search-run", "Search")
             .size(ControlSize::Small)
@@ -1984,12 +2037,12 @@ impl AppView {
         self.refresh_view(cx);
     }
 
-    fn set_within_scope(&mut self, within: bool, cx: &mut Context<Self>) {
-        if self.within_active == within {
+    fn set_within_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
+        if self.within_active == scope.is_within() {
             return;
         }
-        self.within_active = within;
-        self.within_view = if within {
+        self.within_active = scope.is_within();
+        self.within_view = if scope.is_within() {
             self.session.view().map(|view| view.id)
         } else {
             None
@@ -2150,7 +2203,7 @@ impl AppView {
         let intro = format!("{} \u{00b7} {} messages", stats.path, stats.message_count);
         let sections = information_sections(&stats);
         let session = cx.new(|_| ModalSession::new(ModalScope::Application));
-        let sheet_view = cx.new(|_| DetailsSheet::new(intro, sections, true, session.clone()));
+        let sheet_view = cx.new(|_| DetailsSheet::savable(intro, sections, session.clone()));
         self.details_subscription = Some(cx.subscribe_in(
             &sheet_view,
             window,
@@ -2573,6 +2626,10 @@ impl AppView {
         let naming = match options.naming {
             ExportNaming::DateSubject => NamingPreference::DateSubject,
             ExportNaming::Sequence { .. } => NamingPreference::Sequence,
+            // The preference records what the sheet opens with next time.
+            // An unknown naming scheme has no matching preference, so keep
+            // the current one rather than guess.
+            _ => self.settings.value().export_naming,
         };
         let separator = options.csv_separator.to_string();
         self.settings.update(|settings| {
@@ -3054,7 +3111,6 @@ impl AppView {
                 "mbox reads an existing MBOX archive where it is. Nothing here talks to a \
                  network or changes the archive.",
                 sections,
-                false,
                 session.clone(),
             )
         });
@@ -3390,6 +3446,10 @@ impl Render for AppView {
             Lifecycle::Opening { .. } | Lifecycle::Closing { .. } => self.opening_state(cx),
             Lifecycle::Failed { .. } => self.failed_state(cx),
             Lifecycle::Ready(_) => self.ready_state(window, cx),
+            // An archive in a state this build does not know yet is not
+            // known to be ready, so show the transitional screen instead of
+            // content it may not have.
+            _ => self.opening_state(cx),
         };
         let toolbar = self.toolbar(cx);
         let status = self.status_bar(cx);
@@ -3461,7 +3521,7 @@ fn message_columns(
                         );
                     }
                 }
-                let label = format::attachment_label(row.has_attachments);
+                let label = format::attachment_label(row);
                 if !label.is_empty() {
                     line = line.child(
                         div()
@@ -3705,6 +3765,26 @@ fn directory_size(path: &Path) -> u64 {
     total
 }
 
+/// Builds the sidebar's initial source list.
+///
+/// The static tree has unique row ids, so [`SourceList::new`] accepts it. It
+/// is the only constructor and GPUI's entity builder takes an infallible
+/// closure, so a rejection cannot be propagated out of [`AppView::new`]: it
+/// is logged and the list is retried with an empty tree, which the default
+/// tree accepts without inspecting any id.
+fn initial_sources(cx: &mut Context<SourceList>) -> SourceList {
+    let mut nodes = source_nodes(&[]);
+    loop {
+        match SourceList::new(nodes, cx) {
+            Ok(list) => return list,
+            Err(error) => {
+                tracing::error!("the source list was rejected: {error}");
+                nodes = Vec::new();
+            }
+        }
+    }
+}
+
 fn source_nodes(labels: &[(String, u64)]) -> Vec<SourceNode> {
     let mut nodes = vec![SourceNode::section(
         "mailboxes",
@@ -3743,6 +3823,8 @@ fn sort_label(sort: SortKey) -> &'static str {
         SortKey::From => "From",
         SortKey::Subject => "Subject",
         SortKey::Size => "Size",
+        // A column this build does not know still has a neutral label.
+        _ => "Messages",
     }
 }
 
@@ -3754,6 +3836,8 @@ fn progress_line(progress: &Progress) -> String {
         mbox_archive::JobKind::Exporting => "Exporting",
         mbox_archive::JobKind::Merging => "Merging",
         mbox_archive::JobKind::Statistics => "Computing statistics",
+        // A future job kind still has a truthful generic label.
+        _ => "Working",
     };
     match progress.total {
         Some(total) if total > 0 => {
