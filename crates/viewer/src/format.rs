@@ -38,9 +38,9 @@ pub fn size_label(bytes: u64) -> String {
     }
 }
 
-/// The attachment indicator cell.
-pub fn attachment_label(has_attachments: bool) -> &'static str {
-    if has_attachments {
+/// The attachment indicator cell for `row`.
+pub fn attachment_label(row: &Row) -> &'static str {
+    if row.has_attachments {
         "\u{1F4CE}"
     } else {
         ""

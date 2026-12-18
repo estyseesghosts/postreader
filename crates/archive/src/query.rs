@@ -91,12 +91,15 @@ pub fn build_view(
         } else {
             (0, false)
         };
-        let total = if spec.threaded {
-            build_threaded(
-                database, view_id, spec, &parsed, filtered, matched, progress, cancel,
-            )?
+        let coverage = if filtered {
+            Coverage::Matches
         } else {
-            build_flat(database, view_id, spec, filtered, progress, cancel)?
+            Coverage::WholeArchive
+        };
+        let total = if spec.threaded {
+            build_threaded(database, view_id, spec, coverage, matched, progress, cancel)?
+        } else {
+            build_flat(database, view_id, spec, coverage, progress, cancel)?
         };
         truncated |= total.truncated;
         Ok((total.count, truncated))
@@ -140,6 +143,15 @@ pub fn build_view(
     })
 }
 
+/// Which messages a view is built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Coverage {
+    /// Only the messages the query selected.
+    Matches,
+    /// Every message in the archive.
+    WholeArchive,
+}
+
 /// Result of writing the rows of a view.
 struct BuiltView {
     count: u64,
@@ -151,21 +163,20 @@ fn build_flat(
     database: &Database,
     view_id: u64,
     spec: &ViewSpec,
-    filtered: bool,
+    coverage: Coverage,
     progress: &mut dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<BuiltView> {
-    if filtered {
-        build_sorted_selection(database, view_id, spec, progress, cancel)
-    } else {
-        build_indexed_view(
+    match coverage {
+        Coverage::Matches => build_sorted_selection(database, view_id, spec, progress, cancel),
+        Coverage::WholeArchive => build_indexed_view(
             database,
             view_id,
             spec.sort,
             spec.direction,
             progress,
             cancel,
-        )
+        ),
     }
 }
 
@@ -190,23 +201,22 @@ fn build_indexed_view(
             count += 1;
             Ok(())
         };
-        let reverse = direction == Direction::Descending;
         match sort {
             SortKey::Date => {
                 let table = transaction.open_multimap_table(schema::BY_DATE)?;
-                walk_multimap(&table, reverse, &mut visit)?;
+                walk_multimap(&table, direction, &mut visit)?;
             }
             SortKey::Size => {
                 let table = transaction.open_multimap_table(schema::BY_SIZE)?;
-                walk_multimap(&table, reverse, &mut visit)?;
+                walk_multimap(&table, direction, &mut visit)?;
             }
             SortKey::From => {
                 let table = transaction.open_multimap_table(schema::BY_FROM)?;
-                walk_multimap(&table, reverse, &mut visit)?;
+                walk_multimap(&table, direction, &mut visit)?;
             }
             SortKey::Subject => {
                 let table = transaction.open_multimap_table(schema::BY_SUBJECT)?;
-                walk_multimap(&table, reverse, &mut visit)?;
+                walk_multimap(&table, direction, &mut visit)?;
             }
         }
     }
@@ -306,21 +316,21 @@ fn build_sorted_selection(
 }
 
 /// Build a threaded view using the upstream JWZ algorithm.
-#[allow(clippy::too_many_arguments)]
+///
+/// The query itself was already evaluated by `scan_matches`; this step only
+/// reads the resulting selection, so it needs the spec, not the parsed terms.
 fn build_threaded(
     database: &Database,
     view_id: u64,
     spec: &ViewSpec,
-    _parsed: &SearchQuery,
-    filtered: bool,
+    coverage: Coverage,
     matched: u64,
     progress: &mut dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<BuiltView> {
-    let candidates = if filtered {
-        matched
-    } else {
-        database.begin_read()?.open_table(schema::MESSAGES)?.len()?
+    let candidates = match coverage {
+        Coverage::Matches => matched,
+        Coverage::WholeArchive => database.begin_read()?.open_table(schema::MESSAGES)?.len()?,
     };
     if candidates > MAX_THREAD_MESSAGES {
         return Err(ArchiveError::Limit(format!(
@@ -334,7 +344,7 @@ fn build_threaded(
     {
         let transaction = database.begin_read()?;
         let entries_table = transaction.open_table(schema::ENTRIES)?;
-        if filtered {
+        if coverage == Coverage::Matches {
             let selected = transaction.open_table(schema::SELECTED)?;
             for item in selected.iter()? {
                 if cancel.is_cancelled() {
@@ -710,16 +720,16 @@ fn operation_matches(haystack: &str, operator: &SearchOperator) -> bool {
     }
 }
 
-/// Iterate a multimap in key order, visiting every sequence.
+/// Iterate a multimap in `direction` key order, visiting every sequence.
 fn walk_multimap<K>(
     table: &redb::MultimapTable<'_, K, u64>,
-    reverse: bool,
+    direction: Direction,
     visit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<()>
 where
     K: redb::Key + 'static,
 {
-    if reverse {
+    if direction == Direction::Descending {
         for item in table.iter()?.rev() {
             let (_, values) = item?;
             for value in values {

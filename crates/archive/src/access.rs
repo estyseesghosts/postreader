@@ -7,9 +7,9 @@
 //! with the live writer and follows its commits, and no handle is moved
 //! between threads.
 //!
-//! [`IndexRead`] is the small surface those lanes need. [`ArchiveIndex`] and
-//! [`ArchiveReader`] both implement it, so a job is written once and runs on
-//! either.
+//! [`IndexRead`] is the small surface those lanes need. [`crate::index::ArchiveIndex`]
+//! and [`ArchiveReader`] both implement it, so a job is written once and runs
+//! on either.
 
 use std::path::Path;
 use std::path::PathBuf;

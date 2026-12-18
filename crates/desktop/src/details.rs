@@ -4,12 +4,17 @@
 //! window handles, so this view owns no filesystem code.
 
 use gpui::div;
-use gpui::prelude::*;
 use gpui::px;
 use gpui::Context;
 use gpui::Entity;
 use gpui::EventEmitter;
+use gpui::InteractiveElement;
+use gpui::IntoElement;
+use gpui::ParentElement;
+use gpui::Render;
 use gpui::SharedString;
+use gpui::StatefulInteractiveElement;
+use gpui::Styled;
 use gpui::Window;
 use silvestris::controls::Button;
 use silvestris::controls::ControlSize;
@@ -20,6 +25,7 @@ use silvestris::ActiveTheme;
 
 /// What the sheet asks the window to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DetailsEvent {
     /// Write the statistics as JSON.
     SaveJson,
@@ -67,17 +73,30 @@ pub struct DetailsSheet {
 impl EventEmitter<DetailsEvent> for DetailsSheet {}
 
 impl DetailsSheet {
-    /// Build a sheet. `can_save` adds the JSON and CSV buttons.
+    /// Build a sheet without the statistics-saving buttons.
     pub fn new(
         intro: impl Into<SharedString>,
         sections: Vec<DetailsSection>,
-        can_save: bool,
         session: Entity<ModalSession>,
     ) -> Self {
         Self {
             intro: intro.into(),
             sections,
-            can_save,
+            can_save: false,
+            session,
+        }
+    }
+
+    /// Build a sheet whose actions write the statistics as JSON or CSV.
+    pub fn savable(
+        intro: impl Into<SharedString>,
+        sections: Vec<DetailsSection>,
+        session: Entity<ModalSession>,
+    ) -> Self {
+        Self {
+            intro: intro.into(),
+            sections,
+            can_save: true,
             session,
         }
     }

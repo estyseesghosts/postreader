@@ -23,6 +23,7 @@ const CONVERSION_INPUT_FACTOR: usize = 2;
 
 /// Where the displayed text came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BodySource {
     /// A decoded `text/plain` part.
     Plain,

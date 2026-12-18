@@ -1,0 +1,18 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Developer tasks and quality gates for the workspace"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+proc-macro2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+walkdir.workspace = true

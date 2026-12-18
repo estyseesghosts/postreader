@@ -14,6 +14,7 @@ pub type Result<T> = std::result::Result<T, ArchiveError>;
 
 /// A failed archive operation.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ArchiveError {
     /// The source or a cache file could not be read or written.
     #[error("{}: {source}", path.display())]

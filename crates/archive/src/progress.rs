@@ -33,6 +33,7 @@ impl CancelToken {
 
 /// Which kind of work a progress report describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JobKind {
     /// Streaming the source into the index.
     Indexing,

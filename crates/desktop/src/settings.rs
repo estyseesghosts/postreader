@@ -21,6 +21,7 @@ use silvestris::ThemePreference;
 
 /// How the message list and the reader share the workspace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum LayoutMode {
     /// List above the reader.
     #[default]
@@ -103,6 +104,7 @@ pub struct AppSettings {
 
 /// Sort applied when an archive opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SortPreference {
     /// Newest first by message date.
     #[default]
@@ -142,6 +144,7 @@ impl SortPreference {
 
 /// Direction applied when an archive opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum DirectionPreference {
     /// Newest or largest first.
     #[default]
@@ -152,6 +155,7 @@ pub enum DirectionPreference {
 
 /// Naming an export sheet starts with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum NamingPreference {
     /// Date and subject.
     #[default]

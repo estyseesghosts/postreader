@@ -3173,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "mbox-archive"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -3197,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "mbox-desktop"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3216,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "mbox-viewer"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "chrono",
  "mbox-archive",
@@ -3247,6 +3247,7 @@ dependencies = [
  "postcard",
  "quoted_printable",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "toml 0.8.23",
@@ -7264,6 +7265,18 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xtask"
+version = "0.0.2"
+dependencies = [
+ "anyhow",
+ "proc-macro2",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "walkdir",
+]
 
 [[package]]
 name = "y4m"

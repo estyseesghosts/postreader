@@ -8,12 +8,19 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui::div;
-use gpui::prelude::*;
+use gpui::prelude::FluentBuilder;
 use gpui::px;
+use gpui::AppContext;
 use gpui::Context;
 use gpui::Entity;
 use gpui::EventEmitter;
+use gpui::InteractiveElement;
+use gpui::IntoElement;
+use gpui::ParentElement;
+use gpui::Render;
 use gpui::SharedString;
+use gpui::StatefulInteractiveElement;
+use gpui::Styled;
 use gpui::Window;
 use mbox_viewer::format;
 use silvestris::controls::Button;
@@ -40,6 +47,7 @@ use crate::settings::PREVIEW_BUDGET_RANGE;
 
 /// What the sheet asks the window to do.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum PreferencesEvent {
     /// Apply and persist this document.
     Save(Box<AppSettings>),

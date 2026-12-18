@@ -1,5 +1,7 @@
-mbox-desktop 0.0.1 — portable Windows x64
+mbox-desktop 0.0.2 — portable Windows x64
 =========================================
+
+This archive was produced by the release workflow.
 
 Run mbox-desktop.exe. It is a GUI application; no console window opens.
 

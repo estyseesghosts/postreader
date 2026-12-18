@@ -7,12 +7,18 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::div;
-use gpui::prelude::*;
+use gpui::prelude::FluentBuilder;
 use gpui::px;
 use gpui::Context;
 use gpui::Entity;
 use gpui::EventEmitter;
+use gpui::InteractiveElement;
+use gpui::IntoElement;
+use gpui::ParentElement;
+use gpui::Render;
 use gpui::SharedString;
+use gpui::StatefulInteractiveElement;
+use gpui::Styled;
 use gpui::Window;
 use mbox_archive::MergeOptions;
 use silvestris::controls::Button;
@@ -29,6 +35,7 @@ use silvestris::ActiveTheme;
 
 /// What the sheet asks the window to do.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum MergeEvent {
     /// Start this merge and close the sheet.
     Run {
@@ -114,18 +121,23 @@ impl MergeDialog {
             .run_modal(window, cx);
     }
 
-    fn move_input(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
-        let target = if up {
-            index.checked_sub(1)
-        } else if index + 1 < self.inputs.len() {
-            Some(index + 1)
-        } else {
-            None
-        };
-        if let Some(target) = target {
-            self.inputs.swap(index, target);
-            cx.notify();
+    /// Move the input at `index` one place towards the front of the list.
+    fn move_input_up(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(target) = index.checked_sub(1) {
+            self.swap_inputs(index, target, cx);
         }
+    }
+
+    /// Move the input at `index` one place towards the back of the list.
+    fn move_input_down(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index + 1 < self.inputs.len() {
+            self.swap_inputs(index, index + 1, cx);
+        }
+    }
+
+    fn swap_inputs(&mut self, index: usize, target: usize, cx: &mut Context<Self>) {
+        self.inputs.swap(index, target);
+        cx.notify();
     }
 
     fn remove_input(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -186,7 +198,7 @@ impl Render for MergeDialog {
             let up = Button::new(SharedString::from(format!("merge-up-{index}")), "\u{2191}")
                 .size(ControlSize::Small)
                 .on_click(cx.listener(move |dialog, _, _, cx| {
-                    dialog.move_input(index, true, cx);
+                    dialog.move_input_up(index, cx);
                 }));
             let down = Button::new(
                 SharedString::from(format!("merge-down-{index}")),
@@ -194,7 +206,7 @@ impl Render for MergeDialog {
             )
             .size(ControlSize::Small)
             .on_click(cx.listener(move |dialog, _, _, cx| {
-                dialog.move_input(index, false, cx);
+                dialog.move_input_down(index, cx);
             }));
             let remove = Button::new(
                 SharedString::from(format!("merge-remove-{index}")),

@@ -47,8 +47,11 @@ pub fn filter_term(field: &str, value: &str) -> Result<Option<String>, String> {
     Ok(Some(format!("{field}:{value}")))
 }
 
-/// Combine filled filter fields with `has:attachment`, in the given order.
-pub fn build_query(fields: &[(&str, &str)], attachments: bool) -> Result<String, String> {
+/// Combine filled filter fields into one query, in the given order.
+///
+/// A caller that also filters on attachments appends `has:attachment`
+/// itself, as the filter panel does.
+pub fn build_query(fields: &[(&str, &str)]) -> Result<String, String> {
     let mut terms = Vec::new();
     for (field, value) in fields {
         let term = match *field {
@@ -58,9 +61,6 @@ pub fn build_query(fields: &[(&str, &str)], attachments: bool) -> Result<String,
         if let Some(term) = term {
             terms.push(term);
         }
-    }
-    if attachments {
-        terms.push("has:attachment".to_string());
     }
     Ok(terms.join(" "))
 }
@@ -111,15 +111,13 @@ mod tests {
 
     #[test]
     fn filled_fields_combine_with_and_in_order() {
-        let query = build_query(
-            &[
-                ("from", "Alice"),
-                ("subject", ""),
-                ("body", "contract signed"),
-            ],
-            true,
-        )
+        let query = build_query(&[
+            ("from", "Alice"),
+            ("subject", ""),
+            ("body", "contract signed"),
+        ])
         .expect("query");
+        let query = format!("{query} has:attachment");
         assert_eq!(query, "from:Alice body:\"contract signed\" has:attachment");
         assert!(mbox_archive::query_problems(&query).is_empty());
     }

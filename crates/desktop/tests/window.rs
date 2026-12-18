@@ -15,6 +15,8 @@ use mbox_archive::ExportOptions;
 use mbox_archive::ExportScope;
 use mbox_desktop::app::AppView;
 use mbox_desktop::app::ExportKind;
+use mbox_desktop::app::RowGrouping;
+use mbox_desktop::app::SearchScope;
 use mbox_desktop::reader::ReaderMode;
 use mbox_desktop::settings::Settings;
 use mbox_viewer::session::ArchiveSession;
@@ -333,7 +335,7 @@ fn searches_use_the_upstream_query_language_and_within_scope() {
 
     // A metadata filter is answered from the index.
     view.update(cx, |view, cx| {
-        view.run_search("subject:Message 1", false, cx);
+        view.run_search("subject:Message 1", SearchScope::All, cx);
     });
     let matched = wait_for(&view, cx, 1);
     let count = cx.read(|cx| view.read(cx).message_count());
@@ -346,7 +348,7 @@ fn searches_use_the_upstream_query_language_and_within_scope() {
 
     // A body term takes the bounded full-text path.
     view.update(cx, |view, cx| {
-        view.run_search("body:\"Body number 2\"", false, cx);
+        view.run_search("body:\"Body number 2\"", SearchScope::All, cx);
     });
     assert!(wait_for(&view, cx, 1), "body filter matched one message");
     let committed = cx.read(|cx| view.read(cx).committed_query().to_string());
@@ -354,11 +356,11 @@ fn searches_use_the_upstream_query_language_and_within_scope() {
 
     // Freeze the current results, then narrow inside them.
     view.update(cx, |view, cx| {
-        view.run_search("subject:Message", false, cx);
+        view.run_search("subject:Message", SearchScope::All, cx);
     });
     assert!(wait_for(&view, cx, 3), "the broad search matched all three");
     view.update(cx, |view, cx| {
-        view.run_search("body:\"Body number 2\"", true, cx);
+        view.run_search("body:\"Body number 2\"", SearchScope::WithinResults, cx);
     });
     assert!(
         wait_for(&view, cx, 1),
@@ -367,7 +369,7 @@ fn searches_use_the_upstream_query_language_and_within_scope() {
 
     // An invalid filter is reported inline and never reaches the backend.
     view.update(cx, |view, cx| {
-        view.run_search("after:2024-13-45", false, cx);
+        view.run_search("after:2024-13-45", SearchScope::All, cx);
     });
     cx.run_until_parked();
     let error = cx.read(|cx| view.read(cx).search_error().map(str::to_owned));
@@ -443,10 +445,10 @@ fn marks_bookmarks_and_threading_are_window_state() {
     // Threading is a persisted list preference.
     view.update(cx, |view, cx| view.view_bookmarks(cx));
     assert!(wait_for_rows(&view, cx, 3), "the bookmarks view closed");
-    view.update(cx, |view, cx| view.set_threaded(true, cx));
+    view.update(cx, |view, cx| view.set_threaded(RowGrouping::Threaded, cx));
     assert!(cx.read(|cx| view.read(cx).is_threaded()));
     assert!(wait_for_rows(&view, cx, 3), "threading keeps the row count");
-    view.update(cx, |view, cx| view.set_threaded(false, cx));
+    view.update(cx, |view, cx| view.set_threaded(RowGrouping::Flat, cx));
     assert!(wait_for_rows(&view, cx, 3), "flat view restored");
 }
 
@@ -740,7 +742,7 @@ fn theme_commands_apply_immediately_and_persist() {
     // Narrow the results, select within them, and switch again while both a
     // search and a preview are live.
     view.update(cx, |view, cx| {
-        view.run_search("subject:Message 1", false, cx)
+        view.run_search("subject:Message 1", SearchScope::All, cx)
     });
     assert!(wait_for_rows(&view, cx, 1), "the search narrowed the view");
     assert!(
@@ -877,7 +879,7 @@ fn clearing_while_a_search_is_pending_restores_the_baseline() {
 
     // Submit a body search and clear the field before the worker publishes.
     view.update(cx, |view, cx| {
-        view.run_search("body:\"Body number 2\"", false, cx);
+        view.run_search("body:\"Body number 2\"", SearchScope::All, cx);
         view.clear_search(cx);
     });
     assert!(
