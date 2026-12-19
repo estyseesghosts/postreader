@@ -34,6 +34,9 @@ fn main() -> anyhow::Result<()> {
             cx.quit();
             return;
         }
+        // Restore the saved interface and text scale before the first window
+        // exists; later changes apply through the same runtime preferences.
+        silvestris::scaling::set_preferences(settings.value().scale, cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

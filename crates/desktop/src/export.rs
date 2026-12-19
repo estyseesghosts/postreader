@@ -10,7 +10,6 @@ use std::rc::Rc;
 
 use gpui::div;
 use gpui::prelude::FluentBuilder;
-use gpui::px;
 use gpui::AnyElement;
 use gpui::AppContext;
 use gpui::Context;
@@ -38,6 +37,7 @@ use silvestris::file_panel::SavePanel;
 use silvestris::file_panel::StdFsProvider;
 use silvestris::modal::ModalResult;
 use silvestris::modal::ModalSession;
+use silvestris::scaling;
 use silvestris::sheet;
 use silvestris::ActiveTheme;
 
@@ -247,7 +247,12 @@ impl ExportDialog {
     }
 
     fn format_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut box_column = div().flex().flex_col().gap(px(4.)).pt(px(4.));
+        let scale = scaling::effective(cx);
+        let mut box_column = div()
+            .flex()
+            .flex_col()
+            .gap(scale.ui_px(4.))
+            .pt(scale.ui_px(4.));
         match self.format() {
             ExportFormat::Eml => {
                 box_column = box_column.child(
@@ -265,11 +270,11 @@ impl ExportDialog {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .child(div().w(px(200.)).child(self.separator.clone()))
+                        .gap(scale.ui_px(8.))
+                        .child(div().w(scale.ui_px(200.)).child(self.separator.clone()))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(scale.font_px(11.))
                                 .child("One character; comma by default."),
                         ),
                 );
@@ -323,7 +328,8 @@ impl ExportDialog {
 }
 
 impl Render for ExportDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         if let Some(separator) = self.separator.read(cx).text().chars().next() {
             self.csv_separator = separator.to_string();
@@ -376,22 +382,22 @@ impl Render for ExportDialog {
         let run = Button::new("export-run", "Export")
             .size(ControlSize::Small)
             .on_click(cx.listener(|dialog, _, window, cx| dialog.run(window, cx)));
-        div()
+        let content = div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .p(px(16.))
+            .gap(scale.ui_px(10.))
+            .p(scale.ui_px(16.))
             .w_full()
             .text_color(silvestris::convert::hsla(theme.colors.text))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_size(px(13.)).child(self.description.clone()))
+                    .gap(scale.ui_px(2.))
+                    .child(div().text_size(scale.font_px(13.)).child(self.description.clone()))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(scale.font_px(11.))
                             .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                             .child(
                                 "The scope is frozen when this sheet opens; it does not follow the list.",
@@ -405,12 +411,12 @@ impl Render for ExportDialog {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(scale.ui_px(8.))
                     .child(
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(scale.font_px(11.))
                             .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                             .child(destination),
                     )
@@ -419,7 +425,7 @@ impl Render for ExportDialog {
             .when_some(error, |column, error| {
                 column.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(scale.font_px(11.))
                         .text_color(silvestris::convert::hsla(theme.colors.error))
                         .child(error),
                 )
@@ -428,9 +434,10 @@ impl Render for ExportDialog {
                 div()
                     .flex()
                     .justify_end()
-                    .gap(px(8.))
+                    .gap(scale.ui_px(8.))
                     .child(cancel)
                     .child(run),
-            )
+            );
+        scaling::content_root(window, cx).child(content)
     }
 }

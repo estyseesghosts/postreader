@@ -9,7 +9,6 @@ use std::rc::Rc;
 
 use gpui::div;
 use gpui::prelude::FluentBuilder;
-use gpui::px;
 use gpui::AppContext;
 use gpui::Context;
 use gpui::Entity;
@@ -31,10 +30,13 @@ use silvestris::controls::RadioGroup;
 use silvestris::controls::RadioOption;
 use silvestris::controls::TextField;
 use silvestris::controls::TextFieldEvent;
+use silvestris::core::scale_preferences::ScalePreferences;
 use silvestris::file_panel::OpenPanel;
 use silvestris::file_panel::StdFsProvider;
 use silvestris::modal::ModalResult;
 use silvestris::modal::ModalSession;
+use silvestris::preferences::ScaleSection;
+use silvestris::scaling;
 use silvestris::sheet;
 use silvestris::ActiveTheme;
 
@@ -61,6 +63,8 @@ pub struct PreferencesSheet {
     date_format: Entity<TextField>,
     budget: Entity<TextField>,
     separator: Entity<TextField>,
+    scale: Entity<ScaleSection>,
+    initial_scale: ScalePreferences,
     error: Option<String>,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -97,6 +101,19 @@ impl PreferencesSheet {
             field.set_text(settings.csv_separator.clone(), cx);
             field
         });
+        let initial_scale = settings.scale;
+        let scale_sheet = cx.entity().downgrade();
+        let scale = cx.new(|cx| {
+            ScaleSection::new(window, cx).on_change(move |preferences, cx| {
+                scaling::set_preferences(preferences, cx);
+                if let Some(sheet) = scale_sheet.upgrade() {
+                    sheet.update(cx, |sheet, cx| {
+                        sheet.draft.scale = preferences;
+                        cx.notify();
+                    });
+                }
+            })
+        });
         let mut sheet = Self {
             draft: settings.clone(),
             cache_root: cache_root.display().to_string(),
@@ -104,6 +121,8 @@ impl PreferencesSheet {
             date_format,
             budget,
             separator,
+            scale,
+            initial_scale,
             error: None,
             _subscriptions: Vec::new(),
         };
@@ -204,6 +223,9 @@ impl PreferencesSheet {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The scale section previews live; cancelling puts the window back
+        // on the value it opened with instead of leaving an unsaved scale.
+        scaling::set_preferences(self.initial_scale, cx);
         sheet::dismiss(self.session.clone(), ModalResult::Cancelled, window, cx);
     }
 }
@@ -216,7 +238,8 @@ fn valid_date_format(pattern: &str) -> bool {
 }
 
 impl Render for PreferencesSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         let layout = RadioGroup::new(
             "pref-layout",
@@ -319,8 +342,8 @@ impl Render for PreferencesSheet {
             .id("pref-recent")
             .flex()
             .flex_col()
-            .gap(px(3.))
-            .max_h(px(120.))
+            .gap(scale.ui_px(3.))
+            .max_h(scale.ui_px(120.))
             .overflow_y_scroll();
         for (index, path) in self.draft.recent.iter().enumerate() {
             let remove = Button::new(SharedString::from(format!("pref-recent-{index}")), "Remove")
@@ -335,12 +358,12 @@ impl Render for PreferencesSheet {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(scale.ui_px(6.))
                     .child(
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(10.))
+                            .text_size(scale.font_px(10.))
                             .child(path.clone()),
                     )
                     .child(remove),
@@ -349,7 +372,7 @@ impl Render for PreferencesSheet {
         if self.draft.recent.is_empty() {
             recent = recent.child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(scale.font_px(10.))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child("No recent archives."),
             );
@@ -367,34 +390,36 @@ impl Render for PreferencesSheet {
         let save = Button::new("pref-save", "Save")
             .size(ControlSize::Small)
             .on_click(cx.listener(|sheet, _, window, cx| sheet.save(window, cx)));
-        div()
+        let content = div()
             .id("pref-scroll")
+            .debug_selector(|| "pref-scroll".into())
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .p(px(16.))
+            .gap(scale.ui_px(8.))
+            .p(scale.ui_px(16.))
             .w_full()
-            .max_h(px(560.))
+            .max_h(scale.ui_px(560.))
             .overflow_y_scroll()
             .text_color(silvestris::convert::hsla(theme.colors.text))
             .child(layout)
             .child(sidebar)
+            .child(self.scale.clone())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(div().w(px(150.)).child(self.date_format.clone()))
+                    .gap(scale.ui_px(8.))
+                    .child(div().w(scale.ui_px(150.)).child(self.date_format.clone()))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(scale.font_px(10.))
                             .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                             .child(format!("Preview: {preview_line}")),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(scale.font_px(10.))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child("The date format applies to windows opened after saving."),
             )
@@ -404,11 +429,11 @@ impl Render for PreferencesSheet {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(div().w(px(150.)).child(self.budget.clone()))
+                    .gap(scale.ui_px(8.))
+                    .child(div().w(scale.ui_px(150.)).child(self.budget.clone()))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(scale.font_px(10.))
                             .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                             .child("Decoded body retained per message; 1 to 32 MiB."),
                     ),
@@ -417,19 +442,19 @@ impl Render for PreferencesSheet {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(scale.ui_px(8.))
                     .child(
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(10.))
+                            .text_size(scale.font_px(10.))
                             .child(format!("Cache: {cache}")),
                     )
                     .child(choose_cache),
             )
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(scale.font_px(10.))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child("A new cache folder takes effect after mbox is restarted."),
             )
@@ -438,11 +463,11 @@ impl Render for PreferencesSheet {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(div().w(px(150.)).child(self.separator.clone()))
+                    .gap(scale.ui_px(8.))
+                    .child(div().w(scale.ui_px(150.)).child(self.separator.clone()))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(scale.font_px(10.))
                             .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                             .child("One character; comma by default."),
                     ),
@@ -452,14 +477,22 @@ impl Render for PreferencesSheet {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(11.)).child("Recent archives"))
+                    .child(div().text_size(scale.font_px(11.)).child("Recent archives"))
                     .child(clear_recent),
             )
-            .child(recent)
+            .child(recent);
+        // The body scrolls; the error and the actions stay pinned below it so
+        // Save and Cancel remain reachable however long the body grows.
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap(scale.ui_px(8.))
+            .px(scale.ui_px(16.))
+            .pb(scale.ui_px(16.))
             .when_some(error, |column, error| {
                 column.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(scale.font_px(11.))
                         .text_color(silvestris::convert::hsla(theme.colors.error))
                         .child(error),
                 )
@@ -468,9 +501,11 @@ impl Render for PreferencesSheet {
                 div()
                     .flex()
                     .justify_end()
-                    .gap(px(8.))
+                    .gap(scale.ui_px(8.))
                     .child(cancel)
                     .child(save),
-            )
+            );
+        scaling::content_root(window, cx)
+            .child(div().flex().flex_col().child(content).child(footer))
     }
 }

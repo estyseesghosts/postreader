@@ -16,6 +16,7 @@ use silvestris::core::prefs::FileStorage;
 use silvestris::core::prefs::Loaded;
 use silvestris::core::prefs::Store;
 use silvestris::core::prefs::Versioned;
+use silvestris::core::scale_preferences::ScalePreferences;
 use silvestris::core::split::SplitState;
 use silvestris::ThemePreference;
 
@@ -100,6 +101,10 @@ pub struct AppSettings {
     /// CSV separator an export sheet starts with.
     #[serde(default = "default_separator")]
     pub csv_separator: String,
+    /// Interface and text scale. Absent means 100% with text following the
+    /// interface.
+    #[serde(default)]
+    pub scale: ScalePreferences,
 }
 
 /// Sort applied when an archive opens.
@@ -201,6 +206,7 @@ impl Default for AppSettings {
             cache_dir: None,
             export_naming: NamingPreference::default(),
             csv_separator: default_separator(),
+            scale: ScalePreferences::default(),
         }
     }
 }
@@ -370,6 +376,7 @@ pub const MAX_RECENT: usize = 10;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use silvestris::core::scale_preferences::ScalePercent;
     use silvestris::Appearance;
     use silvestris::ThemeFamily;
 
@@ -403,6 +410,19 @@ mod tests {
             assert_eq!(loaded.value().default_sort, SortPreference::Subject);
             assert_eq!(loaded.value().bookmarks.get("archive"), Some(&vec![3, 9]));
         }
+    }
+
+    #[test]
+    fn scale_round_trips_with_an_independent_text_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let scale = ScalePreferences::default()
+            .with_ui_percent(ScalePercent::try_from(125).expect("supported"))
+            .with_font_percent(ScalePercent::try_from(150).expect("supported"));
+        let mut settings = Settings::load(&path);
+        settings.update(|value| value.scale = scale);
+        assert!(settings.save_error().is_none());
+        assert_eq!(Settings::load(&path).value().scale, scale);
     }
 
     #[test]

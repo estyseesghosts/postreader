@@ -8,7 +8,6 @@ use std::rc::Rc;
 
 use gpui::div;
 use gpui::prelude::FluentBuilder;
-use gpui::px;
 use gpui::Context;
 use gpui::Entity;
 use gpui::EventEmitter;
@@ -30,6 +29,7 @@ use silvestris::file_panel::SavePanel;
 use silvestris::file_panel::StdFsProvider;
 use silvestris::modal::ModalResult;
 use silvestris::modal::ModalSession;
+use silvestris::scaling;
 use silvestris::sheet;
 use silvestris::ActiveTheme;
 
@@ -185,14 +185,15 @@ impl MergeDialog {
 }
 
 impl Render for MergeDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         let mut list = div()
             .id("merge-list")
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .max_h(px(220.))
+            .gap(scale.ui_px(4.))
+            .max_h(scale.ui_px(220.))
             .overflow_y_scroll();
         for (index, path) in self.inputs.iter().enumerate() {
             let up = Button::new(SharedString::from(format!("merge-up-{index}")), "\u{2191}")
@@ -220,18 +221,18 @@ impl Render for MergeDialog {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(scale.ui_px(6.))
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .w(px(20.))
+                            .text_size(scale.font_px(10.))
+                            .w(scale.ui_px(20.))
                             .child(format!("{}", index + 1)),
                     )
                     .child(
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(scale.font_px(11.))
                             .child(path.display().to_string()),
                     )
                     .child(up)
@@ -242,7 +243,7 @@ impl Render for MergeDialog {
         if self.inputs.is_empty() {
             list = list.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(scale.font_px(11.))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child("No mailboxes added yet."),
             );
@@ -282,21 +283,21 @@ impl Render for MergeDialog {
         let run = Button::new("merge-run", "Merge")
             .size(ControlSize::Small)
             .on_click(cx.listener(|dialog, _, window, cx| dialog.run(window, cx)));
-        div()
+        let content = div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .p(px(16.))
+            .gap(scale.ui_px(10.))
+            .p(scale.ui_px(16.))
             .w_full()
             .text_color(silvestris::convert::hsla(theme.colors.text))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(scale.font_px(13.))
                     .child("Merge the mailboxes below, in this order, into one new mailbox."),
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(scale.font_px(11.))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child(
                         "The inputs are read-only and are checked again as they are copied. \
@@ -304,19 +305,19 @@ impl Render for MergeDialog {
                     ),
             )
             .child(list)
-            .child(div().flex().items_center().gap(px(8.)).child(add))
+            .child(div().flex().items_center().gap(scale.ui_px(8.)).child(add))
             .child(dedup)
             .child(source)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(scale.ui_px(8.))
                     .child(
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(scale.font_px(11.))
                             .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                             .child(output),
                     )
@@ -325,7 +326,7 @@ impl Render for MergeDialog {
             .when_some(error, |column, error| {
                 column.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(scale.font_px(11.))
                         .text_color(silvestris::convert::hsla(theme.colors.error))
                         .child(error),
                 )
@@ -334,9 +335,10 @@ impl Render for MergeDialog {
                 div()
                     .flex()
                     .justify_end()
-                    .gap(px(8.))
+                    .gap(scale.ui_px(8.))
                     .child(cancel)
                     .child(run),
-            )
+            );
+        scaling::content_root(window, cx).child(content)
     }
 }

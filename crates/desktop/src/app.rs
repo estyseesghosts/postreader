@@ -66,7 +66,6 @@ use silvestris::command::dispatch;
 use silvestris::command::CommandRegistry;
 use silvestris::command::CommandScope;
 use silvestris::controls::icon_text;
-use silvestris::controls::ActionMenu;
 use silvestris::controls::Button;
 use silvestris::controls::CellContext;
 use silvestris::controls::CheckState;
@@ -101,8 +100,13 @@ use silvestris::core::split::SplitState;
 use silvestris::file_panel::OpenPanel;
 use silvestris::file_panel::SavePanel;
 use silvestris::file_panel::StdFsProvider;
+use silvestris::icons::ConsumerArtwork;
+use silvestris::icons::DualThemeArtwork;
+use silvestris::icons::GeistCommandIcon;
+use silvestris::icons::PictorialImage;
 use silvestris::modal::ModalScope;
 use silvestris::modal::ModalSession;
+use silvestris::scaling;
 use silvestris::sheet;
 use silvestris::sheet::Sheet;
 use silvestris::shell::Shell;
@@ -110,6 +114,8 @@ use silvestris::split::SplitView;
 use silvestris::standard_menus::ids as menu_ids;
 use silvestris::standard_menus::StandardMenus;
 use silvestris::standard_windows::AppMetadata;
+use silvestris::toolbar::Toolbar;
+use silvestris::toolbar::ToolbarItem;
 use silvestris::ActiveTheme;
 use silvestris::Appearance;
 use silvestris::ThemeFamily;
@@ -356,13 +362,14 @@ fn filter_field(
 }
 
 /// A small caption above one filter field.
-fn label_control(label: &'static str, control: Entity<TextField>) -> AnyElement {
+fn label_control(label: &'static str, control: Entity<TextField>, cx: &App) -> AnyElement {
+    let scale = scaling::effective(cx);
     div()
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .w(px(150.))
-        .child(div().text_size(px(10.)).child(label))
+        .gap(scale.ui_px(2.))
+        .w(scale.ui_px(150.))
+        .child(div().text_size(scale.font_px(10.)).child(label))
         .child(control)
         .into_any_element()
 }
@@ -1739,6 +1746,7 @@ impl AppView {
     }
 
     fn filter_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         let attachments = Checkbox::new("filter-attachments", "Has attachment")
             .size(ControlSize::Small)
@@ -1756,7 +1764,7 @@ impl AppView {
                 view.filters_open = false;
                 cx.notify();
             }));
-        let mut first = div().flex().items_end().gap(px(6.));
+        let mut first = div().flex().items_end().gap(scale.ui_px(6.));
         for (label, control) in [
             ("Sender (From)", &self.filters.from),
             ("To", &self.filters.to),
@@ -1764,9 +1772,9 @@ impl AppView {
             ("Subject", &self.filters.subject),
             ("Message Contents", &self.filters.body),
         ] {
-            first = first.child(label_control(label, control.clone()));
+            first = first.child(label_control(label, control.clone(), cx));
         }
-        let mut second = div().flex().items_end().gap(px(6.));
+        let mut second = div().flex().items_end().gap(scale.ui_px(6.));
         for (label, control) in [
             ("Label", &self.filters.label),
             ("Filename", &self.filters.filename),
@@ -1774,13 +1782,13 @@ impl AppView {
             ("Before", &self.filters.before),
             ("Size", &self.filters.size),
         ] {
-            second = second.child(label_control(label, control.clone()));
+            second = second.child(label_control(label, control.clone(), cx));
         }
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .p(px(8.))
+            .gap(scale.ui_px(6.))
+            .p(scale.ui_px(8.))
             .border_t_1()
             .border_color(silvestris::convert::hsla(theme.colors.separator))
             .child(first)
@@ -1789,7 +1797,7 @@ impl AppView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(scale.ui_px(8.))
                     .child(attachments)
                     .child(apply)
                     .child(close),
@@ -1798,6 +1806,7 @@ impl AppView {
     }
 
     fn search_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         let search = self.search.clone();
         let scope = ScopeBar::new(
@@ -1859,7 +1868,7 @@ impl AppView {
             None
         };
         let searching = self.search_pending;
-        let mut history_list = div().flex().flex_wrap().gap(px(4.));
+        let mut history_list = div().flex().flex_wrap().gap(scale.ui_px(4.));
         if self.history_open {
             for (index, query) in self.search_history.iter().take(8).cloned().enumerate() {
                 history_list = history_list.child(
@@ -1876,9 +1885,9 @@ impl AppView {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .px(px(8.))
-            .py(px(6.))
+            .gap(scale.ui_px(4.))
+            .px(scale.ui_px(8.))
+            .py(scale.ui_px(6.))
             .border_b_1()
             .border_color(silvestris::convert::hsla(theme.colors.separator))
             .child(
@@ -1886,8 +1895,8 @@ impl AppView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
-                    .child(div().flex_1().min_w(px(180.)).child(search))
+                    .gap(scale.ui_px(6.))
+                    .child(div().flex_1().min_w(scale.ui_px(180.)).child(search))
                     .child(scope)
                     .child(run)
                     .child(clear)
@@ -1898,7 +1907,7 @@ impl AppView {
             .when(searching, |row| {
                 row.child(
                     div()
-                        .text_size(px(theme.type_.size_small))
+                        .text_size(scale.font_px(theme.type_.size_small))
                         .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                         .child("Searching\u{2026}"),
                 )
@@ -1906,7 +1915,7 @@ impl AppView {
             .when_some(hint.filter(|_| !searching), |row, hint| {
                 row.child(
                     div()
-                        .text_size(px(theme.type_.size_small))
+                        .text_size(scale.font_px(theme.type_.size_small))
                         .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                         .child(hint),
                 )
@@ -1915,7 +1924,7 @@ impl AppView {
             .when_some(error, |row, error| {
                 row.child(
                     div()
-                        .text_size(px(theme.type_.size_small))
+                        .text_size(scale.font_px(theme.type_.size_small))
                         .text_color(silvestris::convert::hsla(theme.colors.error))
                         .child(error),
                 )
@@ -3157,6 +3166,7 @@ impl AppView {
 
     fn workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
+        let scale = scaling::effective(cx);
         let table = self.table.clone().into_any_element();
         let reader = self.reader_element(cx);
         match self.settings.value().layout {
@@ -3170,14 +3180,14 @@ impl AppView {
                 let state = self.settings.value().split.clone();
                 let list = div()
                     .size_full()
-                    .min_h(px(120.))
-                    .min_w(px(220.))
+                    .min_h(scale.ui_px(120.))
+                    .min_w(scale.ui_px(220.))
                     .child(table)
                     .into_any_element();
                 let pane = div()
                     .size_full()
-                    .min_h(px(120.))
-                    .min_w(px(220.))
+                    .min_h(scale.ui_px(120.))
+                    .min_w(scale.ui_px(220.))
                     .child(reader)
                     .into_any_element();
                 let list_pane = SplitPane {
@@ -3209,56 +3219,71 @@ impl AppView {
         self.reader.clone().into_any_element()
     }
 
-    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let open = Button::new("toolbar-open", "Open\u{2026}")
-            .size(ControlSize::Small)
-            .on_click(cx.listener(|view, _, window, cx| view.open_panel(window, cx)));
-        let threaded = Button::new(
-            "toolbar-threaded",
-            if self.settings.value().threaded {
-                "Threaded"
-            } else {
-                "Flat"
-            },
-        )
-        .size(ControlSize::Small)
-        .on_click(cx.listener(|view, _, _, cx| view.toggle_threaded(cx)));
+    fn toolbar(&self) -> Toolbar {
+        let threaded = if self.settings.value().threaded {
+            "Threaded"
+        } else {
+            "Flat"
+        };
         let marked = self
             .lead
             .is_some_and(|sequence| self.marks.borrow().contains(&sequence));
-        let mark = Button::new("toolbar-mark", if marked { "Unmark" } else { "Mark" })
-            .size(ControlSize::Small)
-            .on_click(cx.listener(|view, _, _, cx| view.toggle_mark(cx)));
         let booked = self
             .lead
             .is_some_and(|sequence| self.bookmarks.borrow().contains(&sequence));
-        let bookmark = Button::new(
-            "toolbar-bookmark",
-            if booked { "Unbookmark" } else { "Bookmark" },
-        )
-        .size(ControlSize::Small)
-        .on_click(cx.listener(|view, _, _, cx| view.toggle_bookmark(cx)));
-        let theme = cx.theme().clone();
-        let action = ActionMenu::new(
-            "toolbar-action",
-            "Action",
-            self.action_menu.clone(),
+        // Artwork: the Aqua half is Silvestris's own pictorial family, so the
+        // toolbar keeps the measured 32 px illustrations. The Geist half is the
+        // nearest monochrome command symbol; Geist has no conversation, flag or
+        // bookmark role yet, so Threaded reuses ListView, Mark reuses Add and
+        // Bookmark reuses Save until those symbols exist.
+        let items = vec![
+            ToolbarItem::pictorial_command(
+                "toolbar-open",
+                "Open\u{2026}",
+                ids::OPEN,
+                dual_theme_artwork("Open", PictorialImage::Open, GeistCommandIcon::Open),
+            ),
+            ToolbarItem::pictorial_toggle(
+                "toolbar-threaded",
+                threaded,
+                ids::THREADED,
+                dual_theme_artwork(
+                    "Threaded",
+                    PictorialImage::ChatBubbles,
+                    GeistCommandIcon::ListView,
+                ),
+            ),
+            ToolbarItem::pictorial_command(
+                "toolbar-mark",
+                if marked { "Unmark" } else { "Mark" },
+                ids::MARK,
+                dual_theme_artwork("Mark", PictorialImage::Flag, GeistCommandIcon::Add),
+            ),
+            ToolbarItem::pictorial_command(
+                "toolbar-bookmark",
+                if booked { "Unbookmark" } else { "Bookmark" },
+                ids::BOOKMARK,
+                dual_theme_artwork("Bookmark", PictorialImage::Bookmark, GeistCommandIcon::Save),
+            ),
+            ToolbarItem::flexible_space("toolbar-space"),
+            ToolbarItem::pictorial_pop_down(
+                "toolbar-action",
+                "Action",
+                self.action_menu.clone(),
+                dual_theme_artwork(
+                    "Action",
+                    PictorialImage::Sliders,
+                    GeistCommandIcon::Overflow,
+                ),
+            ),
+        ];
+        Toolbar::new(
+            "reader-toolbar",
+            "Reader Toolbar",
             self.commands.clone(),
+            items,
         )
-        .size(ControlSize::Small);
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .h(px(theme.metrics.toolbar_height))
-            .child(open)
-            .child(threaded)
-            .child(mark)
-            .child(bookmark)
-            .child(div().flex_1())
-            .child(action)
-            .into_any_element()
+        .customizable(false)
     }
 
     fn status_bar(&self, cx: &App) -> AnyElement {
@@ -3267,19 +3292,21 @@ impl AppView {
             .progress()
             .map(progress_line)
             .unwrap_or_else(|| self.status.to_string());
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         div()
-            .h(px(theme.metrics.status_bar_height))
+            .h(scale.ui_px(theme.metrics.status_bar_height))
             .flex()
             .items_center()
-            .px(px(12.))
-            .text_size(px(theme.type_.size_small))
+            .px(scale.ui_px(12.))
+            .text_size(scale.font_px(theme.type_.size_small))
             .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
             .child(div().truncate().child(progress))
             .into_any_element()
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scale = scaling::effective(cx);
         let open = Button::new("welcome-open", "Open Mailbox\u{2026}")
             .size(ControlSize::Regular)
             .on_click(cx.listener(|view, _, window, cx| view.open_panel(window, cx)));
@@ -3289,20 +3316,24 @@ impl AppView {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(12.))
-            .p(px(32.))
+            .gap(scale.ui_px(12.))
+            .p(scale.ui_px(32.))
             .text_color(silvestris::convert::hsla(theme.colors.text));
         column = column
-            .child(div().text_size(px(20.)).child("mbox"))
+            .child(div().text_size(scale.font_px(20.)).child("mbox"))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(scale.font_px(13.))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child("Open an MBOX archive to browse it in place."),
             )
             .child(open);
         if !recent.is_empty() {
-            let mut list = div().flex().flex_col().gap(px(4.)).mt(px(12.));
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(scale.ui_px(4.))
+                .mt(scale.ui_px(12.));
             for (index, path) in recent.iter().enumerate() {
                 let label = display_name(path);
                 list = list.child(
@@ -3328,6 +3359,7 @@ impl AppView {
     }
 
     fn opening_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scale = scaling::effective(cx);
         let cancel = Button::new("cancel-open", "Cancel")
             .size(ControlSize::Small)
             .on_click(cx.listener(|view, _, _, cx| {
@@ -3342,8 +3374,8 @@ impl AppView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.))
-            .p(px(32.))
+            .gap(scale.ui_px(10.))
+            .p(scale.ui_px(32.))
             .text_color(silvestris::convert::hsla(theme.colors.text))
             .child(self.status.clone())
             .child(cancel)
@@ -3351,6 +3383,7 @@ impl AppView {
     }
 
     fn failed_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scale = scaling::effective(cx);
         let message = self
             .session
             .failure()
@@ -3370,18 +3403,28 @@ impl AppView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.))
-            .p(px(32.))
-            .text_size(px(13.))
+            .gap(scale.ui_px(10.))
+            .p(scale.ui_px(32.))
+            .text_size(scale.font_px(13.))
             .text_color(silvestris::convert::hsla(theme.colors.text))
-            .child(div().text_size(px(16.)).child("Could Not Open Archive"))
             .child(
                 div()
-                    .max_w(px(520.))
+                    .text_size(scale.font_px(16.))
+                    .child("Could Not Open Archive"),
+            )
+            .child(
+                div()
+                    .max_w(scale.ui_px(520.))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child(message),
             )
-            .child(div().flex().gap(px(8.)).child(try_again).child(another))
+            .child(
+                div()
+                    .flex()
+                    .gap(scale.ui_px(8.))
+                    .child(try_again)
+                    .child(another),
+            )
             .into_any_element()
     }
 
@@ -3451,28 +3494,43 @@ impl Render for AppView {
             // content it may not have.
             _ => self.opening_state(cx),
         };
-        let toolbar = self.toolbar(cx);
+        let toolbar = self.toolbar();
         let status = self.status_bar(cx);
         let entity = cx.entity();
         let frame = WindowFrame::new(self.title())
-            .toolbar(toolbar, cx.theme().metrics.toolbar_height)
+            .toolbar_component(toolbar, cx)
             .bottom_bar(status)
             .on_close_requested(move |window, cx| {
                 entity.update(cx, |view, cx| view.on_close(window, cx));
                 true
             });
-        CommandScope::new("mbox-commands", CONTEXT, self.commands.clone()).child(
-            div()
-                .size_full()
-                .track_focus(&self.focus)
-                .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
-                    if let Some(path) = paths.paths().first() {
-                        view.open_archive(path.clone(), None, cx);
-                    }
-                }))
-                .child(frame.child(content)),
+        scaling::content_root(window, cx).child(
+            CommandScope::new("mbox-commands", CONTEXT, self.commands.clone()).child(
+                div()
+                    .size_full()
+                    .track_focus(&self.focus)
+                    .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                        if let Some(path) = paths.paths().first() {
+                            view.open_archive(path.clone(), None, cx);
+                        }
+                    }))
+                    .child(frame.child(content)),
+            ),
         )
     }
+}
+
+/// Pair an Aqua pictorial illustration with the nearest Geist command
+/// symbol, so one toolbar item carries both theme presentations.
+fn dual_theme_artwork(
+    label: &'static str,
+    aqua: PictorialImage,
+    geist: GeistCommandIcon,
+) -> DualThemeArtwork {
+    DualThemeArtwork::new(
+        ConsumerArtwork::with_state(label, move |state, _, _| aqua.element(state)),
+        geist,
+    )
 }
 
 /// The default message columns.
@@ -3487,8 +3545,9 @@ fn message_columns(
         TableColumn::custom(
             "subject",
             "Subject",
-            move |row: &Row, cell: &CellContext, _window, _cx| {
-                let mut line = div().flex().items_center().gap(px(6.));
+            move |row: &Row, cell: &CellContext, _window, cx| {
+                let scale = scaling::effective(cx);
+                let mut line = div().flex().items_center().gap(scale.ui_px(6.));
                 if marked.borrow().contains(&row.sequence) {
                     line = line.child(
                         div()
@@ -3507,7 +3566,11 @@ fn message_columns(
                 }
                 if let Some(thread) = row.thread {
                     if thread.depth > 0 {
-                        line = line.child(div().flex_none().w(px(f32::from(thread.depth) * 12.)));
+                        line = line.child(
+                            div()
+                                .flex_none()
+                                .w(scale.ui_px(f32::from(thread.depth) * 12.)),
+                        );
                     }
                 }
                 line = line.child(icon_text("", format::subject_label(row)));
@@ -3855,7 +3918,8 @@ pub fn open(
     settings: Settings,
     initial: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    let default_bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+    let scale = scaling::effective(cx);
+    let default_bounds = Bounds::centered(None, size(scale.ui_px(1180.), scale.ui_px(760.)), cx);
     let bounds = match settings.value().window {
         Some([x, y, width, height])
             if width.is_finite() && height.is_finite() && width >= 640.0 && height >= 420.0 =>
@@ -3864,7 +3928,12 @@ pub fn open(
         }
         _ => default_bounds,
     };
-    let options = window_options("mbox", bounds, size(px(640.), px(420.)), cx);
+    let options = window_options(
+        "mbox",
+        bounds,
+        size(scale.ui_px(640.), scale.ui_px(420.)),
+        cx,
+    );
     open_window(options, cx, |window, cx| {
         cx.new(|cx| AppView::new(window, session, settings, initial, cx))
     })?;

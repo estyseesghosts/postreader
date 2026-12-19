@@ -10,8 +10,8 @@ use std::ops::Range;
 
 use gpui::div;
 use gpui::prelude::FluentBuilder;
-use gpui::px;
 use gpui::AnyElement;
+use gpui::App;
 use gpui::AppContext;
 use gpui::ClipboardItem;
 use gpui::Context;
@@ -44,6 +44,7 @@ use silvestris::controls::LineWrap;
 use silvestris::controls::Segment;
 use silvestris::controls::SegmentedControl;
 use silvestris::controls::SelectableText;
+use silvestris::scaling;
 use silvestris::ActiveTheme;
 
 /// Bytes requested per raw-source page.
@@ -582,8 +583,9 @@ impl ReaderView {
     }
 
     fn header_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
-        let mut row = div().flex().items_center().gap(px(6.));
+        let mut row = div().flex().items_center().gap(scale.ui_px(6.));
         let segmented = SegmentedControl::new(
             "reader-mode",
             "Message view",
@@ -685,15 +687,20 @@ impl ReaderView {
                 format!("{} fields", preview.headers.len()),
             ));
         }
-        let mut column = div().flex().flex_col().gap(px(3.)).p(px(10.));
+        let scale = scaling::effective(cx);
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(scale.ui_px(3.))
+            .p(scale.ui_px(10.));
         for (label, value) in lines {
             column = column.child(
                 div()
                     .flex()
-                    .gap(px(8.))
+                    .gap(scale.ui_px(8.))
                     .child(
                         div()
-                            .w(px(90.))
+                            .w(scale.ui_px(90.))
                             .flex_none()
                             .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                             .child(label),
@@ -729,9 +736,9 @@ impl ReaderView {
             .child(
                 div()
                     .flex()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .pb(px(8.))
+                    .gap(scale.ui_px(6.))
+                    .px(scale.ui_px(10.))
+                    .pb(scale.ui_px(8.))
                     .child(copy_headers)
                     .child(copy_addresses),
             )
@@ -739,6 +746,7 @@ impl ReaderView {
     }
 
     fn attachment_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         let Some(preview) = &self.preview else {
             return div().into_any_element();
@@ -758,10 +766,10 @@ impl ReaderView {
             let mut row = div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .h(px(theme.metrics.table_row_height))
-                .px(px(8.))
-                .text_size(px(theme.type_.size_view))
+                .gap(scale.ui_px(8.))
+                .h(scale.ui_px(theme.metrics.table_row_height))
+                .px(scale.ui_px(8.))
+                .text_size(scale.font_px(theme.type_.size_view))
                 .text_color(text)
                 .when(selected, |row| {
                     row.bg(silvestris::convert::hsla(theme.controls.field.selection))
@@ -820,9 +828,9 @@ impl ReaderView {
         if preview.attachments_incomplete {
             warning = warning.child(
                 div()
-                    .px(px(8.))
-                    .pb(px(4.))
-                    .text_size(px(theme.type_.size_small))
+                    .px(scale.ui_px(8.))
+                    .pb(scale.ui_px(4.))
+                    .text_size(scale.font_px(theme.type_.size_small))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child("The message was truncated; the attachment list may be incomplete."),
             );
@@ -835,13 +843,13 @@ impl ReaderView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .py(px(4.))
+                    .gap(scale.ui_px(6.))
+                    .px(scale.ui_px(8.))
+                    .py(scale.ui_px(4.))
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(theme.type_.size_small))
+                            .text_size(scale.font_px(theme.type_.size_small))
                             .text_color(secondary)
                             .child(format!(
                                 "{} attachment{}",
@@ -858,11 +866,12 @@ impl ReaderView {
                     .children(copy_name),
             )
             .child(warning)
-            .child(div().max_h(px(140.)).overflow_hidden().child(rows))
+            .child(div().max_h(scale.ui_px(140.)).overflow_hidden().child(rows))
             .into_any_element()
     }
 
     fn warnings(&self, cx: &Context<Self>) -> AnyElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         let Some(preview) = &self.preview else {
             return div().into_any_element();
@@ -889,11 +898,15 @@ impl ReaderView {
         if warnings.is_empty() {
             return div().into_any_element();
         }
-        let mut strip = div().flex().flex_col().px(px(12.)).py(px(4.));
+        let mut strip = div()
+            .flex()
+            .flex_col()
+            .px(scale.ui_px(12.))
+            .py(scale.ui_px(4.));
         for warning in warnings {
             strip = strip.child(
                 div()
-                    .text_size(px(theme.type_.size_small))
+                    .text_size(scale.font_px(theme.type_.size_small))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child(warning.to_string()),
             );
@@ -904,19 +917,20 @@ impl ReaderView {
 
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         let subject = self.summary_subject();
         let address_lines = self.address_lines();
         let mut header = div()
             .flex()
             .flex_col()
-            .gap(px(3.))
-            .px(px(12.))
-            .pt(px(10.))
-            .pb(px(6.));
+            .gap(scale.ui_px(3.))
+            .px(scale.ui_px(12.))
+            .pt(scale.ui_px(10.))
+            .pb(scale.ui_px(6.));
         header = header.child(
             div()
-                .text_size(px(15.))
+                .text_size(scale.font_px(15.))
                 .text_color(silvestris::convert::hsla(theme.colors.text))
                 .child(subject),
         );
@@ -924,11 +938,11 @@ impl Render for ReaderView {
             header = header.child(
                 div()
                     .flex()
-                    .gap(px(8.))
-                    .text_size(px(theme.type_.size_view))
+                    .gap(scale.ui_px(8.))
+                    .text_size(scale.font_px(theme.type_.size_view))
                     .child(
                         div()
-                            .w(px(60.))
+                            .w(scale.ui_px(60.))
                             .flex_none()
                             .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                             .child(label),
@@ -946,11 +960,11 @@ impl Render for ReaderView {
                 header = header.child(
                     div()
                         .flex()
-                        .gap(px(8.))
-                        .text_size(px(theme.type_.size_view))
+                        .gap(scale.ui_px(8.))
+                        .text_size(scale.font_px(theme.type_.size_view))
                         .child(
                             div()
-                                .w(px(60.))
+                                .w(scale.ui_px(60.))
                                 .flex_none()
                                 .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                                 .child("Date"),
@@ -970,8 +984,8 @@ impl Render for ReaderView {
         let find = self.find.clone();
         let cap_notice = (self.capped).then(|| {
             div()
-                .px(px(8.))
-                .text_size(px(theme.type_.size_small))
+                .px(scale.ui_px(8.))
+                .text_size(scale.font_px(theme.type_.size_small))
                 .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                 .child(format!("Showing the first {MAX_MATCHES} matches"))
         });
@@ -982,7 +996,7 @@ impl Render for ReaderView {
         let attachments = self.attachment_section(cx);
         let focused = self.focus.contains_focused(window, cx);
         let reader_focus = self.focus.clone();
-        div()
+        let content = div()
             .size_full()
             .flex()
             .flex_col()
@@ -995,7 +1009,7 @@ impl Render for ReaderView {
             .bg(silvestris::convert::hsla(theme.colors.content))
             .child(
                 header
-                    .child(div().pt(px(6.)).child(actions))
+                    .child(div().pt(scale.ui_px(6.)).child(actions))
                     .when_some(details, |header, details| header.child(details)),
             )
             .when(find_open, |pane| {
@@ -1003,9 +1017,9 @@ impl Render for ReaderView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .pb(px(4.))
+                        .gap(scale.ui_px(6.))
+                        .px(scale.ui_px(8.))
+                        .pb(scale.ui_px(4.))
                         .child(div().flex_1().child(find))
                         .when_some(cap_notice, |row, notice| row.child(notice)),
                 )
@@ -1025,7 +1039,7 @@ impl Render for ReaderView {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(theme.type_.size_small))
+                    .text_size(scale.font_px(theme.type_.size_small))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child(if loading {
                         "Loading the message\u{2026}".to_string()
@@ -1035,7 +1049,8 @@ impl Render for ReaderView {
                     .into_any_element(),
             )
             .child(attachments)
-            .into_any_element()
+            .into_any_element();
+        scaling::content_root(window, cx).child(content)
     }
 }
 
@@ -1063,5 +1078,10 @@ fn header_text(preview: &Preview) -> String {
 /// The reader's own key bindings need a context name.
 pub const CONTEXT: &str = "MboxReaderPane";
 
-/// Pixel width the reader asks its parent for.
-pub const PREFERRED_WIDTH: Pixels = px(420.0);
+/// Baseline width the reader asks its parent for, before application scale.
+pub const PREFERRED_WIDTH: f32 = 420.0;
+
+/// The reader's preferred width at the current interface scale.
+pub fn preferred_width(cx: &App) -> Pixels {
+    scaling::effective(cx).ui_px(PREFERRED_WIDTH)
+}

@@ -4,7 +4,6 @@
 //! window handles, so this view owns no filesystem code.
 
 use gpui::div;
-use gpui::px;
 use gpui::Context;
 use gpui::Entity;
 use gpui::EventEmitter;
@@ -20,6 +19,7 @@ use silvestris::controls::Button;
 use silvestris::controls::ControlSize;
 use silvestris::modal::ModalResult;
 use silvestris::modal::ModalSession;
+use silvestris::scaling;
 use silvestris::sheet;
 use silvestris::ActiveTheme;
 
@@ -107,18 +107,19 @@ impl DetailsSheet {
 }
 
 impl Render for DetailsSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = scaling::effective(cx);
         let theme = cx.theme().clone();
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .p(px(16.))
+            .gap(scale.ui_px(10.))
+            .p(scale.ui_px(16.))
             .w_full()
             .text_color(silvestris::convert::hsla(theme.colors.text))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(scale.font_px(12.))
                     .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                     .child(self.intro.clone()),
             );
@@ -126,15 +127,15 @@ impl Render for DetailsSheet {
             .id("details-scroll")
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .max_h(px(440.))
+            .gap(scale.ui_px(12.))
+            .max_h(scale.ui_px(440.))
             .overflow_y_scroll();
         for section in &self.sections {
-            let mut block = div().flex().flex_col().gap(px(2.));
+            let mut block = div().flex().flex_col().gap(scale.ui_px(2.));
             if let Some(heading) = &section.heading {
                 block = block.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(scale.font_px(11.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(heading.clone()),
                 );
@@ -142,7 +143,7 @@ impl Render for DetailsSheet {
             for line in &section.lines {
                 block = block.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(scale.font_px(11.))
                         .text_color(silvestris::convert::hsla(theme.colors.text_secondary))
                         .child(line.clone()),
                 );
@@ -151,7 +152,11 @@ impl Render for DetailsSheet {
         }
         body = body.child(list);
 
-        let mut actions = div().flex().justify_end().gap(px(8.)).pt(px(4.));
+        let mut actions = div()
+            .flex()
+            .justify_end()
+            .gap(scale.ui_px(8.))
+            .pt(scale.ui_px(4.));
         if self.can_save {
             actions = actions
                 .child(
@@ -174,6 +179,6 @@ impl Render for DetailsSheet {
                 .size(ControlSize::Small)
                 .on_click(cx.listener(|sheet, _, window, cx| sheet.dismiss(window, cx))),
         );
-        body.child(actions)
+        scaling::content_root(window, cx).child(body.child(actions))
     }
 }

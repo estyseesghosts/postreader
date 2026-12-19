@@ -135,11 +135,12 @@ message by checked range.
 
 ## UI
 
-The window is a Silvestris `WindowFrame` with one toolbar row, a source list
-for labels, a paged message table and a reader. There is no application menu
-strip: a Silvestris `ActionMenu` at the trailing end of the toolbar builds a
-`MenuModel` from the same command registry as the keyboard shortcuts, so
-checked, enabled and recent states come from one source. The table talks to a
+The window is a Silvestris `WindowFrame` with one standard `Toolbar`, a source
+list for labels, a paged message table and a reader. There is no application
+menu strip: the toolbar carries Open, Threaded, Mark and Bookmark as pictorial
+items, and a pictorial Action pop-down at the trailing end builds a `MenuModel`
+from the same command registry as the keyboard shortcuts, so checked, enabled
+and recent states come from one source. The table talks to a
 paged row source: a cache miss draws a stable placeholder and requests a range
 outside render. Selection identity is the message identity (archive generation
 plus sequence), never the viewport ordinal.
@@ -148,3 +149,21 @@ Tools are sheets rather than extra windows: Archive Information, Merge
 Mailboxes, Preferences and Help share the modal session and the same
 Silvestris controls. Destructive actions (rebuild, clear cache) ask first, and
 cache removal is limited to paths under the application's cache directory.
+
+Interface and text scale are Silvestris preferences. `AppSettings.scale` stores
+a `ScalePreferences` (interface percent plus follow/independent text mode),
+serialized with serde defaults so an older settings file opens at 100% with text
+following the interface. Startup applies it with `scaling::set_preferences`
+after `silvestris::init` and before the first window. Each render root starts
+with `scaling::content_root`, text roles resolve through `scale.font_px`, and
+authored geometry resolves through `scale.ui_px`. Hairlines, flex ratios,
+pointer deltas and persisted window bounds stay logical.
+
+Persisted lengths follow the component that owns them: the sidebar width is
+kept in baseline units because `Shell` converts on layout and divides pointer
+deltas before reporting, while split divider positions stay logical because
+`SplitView` lays saved positions out as logical pixels and only scales pane
+minimums. The default window size and minimum are derived from the resolved
+scale; a restored frame is logical window space and is left alone. The
+Preferences sheet embeds `ScaleSection`; its body scrolls while the error and
+the Save/Cancel actions stay pinned below it.
