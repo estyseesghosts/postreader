@@ -7,6 +7,7 @@ use std::sync::MutexGuard;
 use std::time::Duration;
 use std::time::Instant;
 
+use gpui::px;
 use gpui::App;
 use gpui::Modifiers;
 use gpui::TestAppContext;
@@ -18,8 +19,15 @@ use mbox_desktop::app::ExportKind;
 use mbox_desktop::app::RowGrouping;
 use mbox_desktop::app::SearchScope;
 use mbox_desktop::reader::ReaderMode;
+use mbox_desktop::settings::DirectionPreference;
+use mbox_desktop::settings::LayoutMode;
+use mbox_desktop::settings::NamingPreference;
 use mbox_desktop::settings::Settings;
+use mbox_desktop::settings::SortPreference;
 use mbox_viewer::session::ArchiveSession;
+use silvestris::core::scale_preferences::ScalePercent;
+use silvestris::core::scale_preferences::ScalePreferences;
+use silvestris::scaling;
 use silvestris::ActiveTheme;
 use silvestris::Appearance;
 use silvestris::ThemeFamily;
@@ -910,4 +918,462 @@ fn clearing_while_a_search_is_pending_restores_the_baseline() {
     assert_eq!(text, "", "the search field is empty");
     let error = cx.read(|cx| view.read(cx).search_error().map(str::to_owned));
     assert!(error.is_none(), "clear leaves no inline error: {error:?}");
+}
+
+/// `debug_bounds` wants a `&'static str`, but menu rows and controls are only
+/// known by index at run time. Tests are short-lived, so leaking the handful of
+/// selector strings they probe is bounded by the process.
+fn selector(id: String) -> &'static str {
+    Box::leak(id.into_boxed_str())
+}
+
+fn click(cx: &mut gpui::VisualTestContext, id: &'static str) {
+    let bounds = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("{id} is on screen"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    draw(cx);
+}
+
+/// Scroll the Preferences body so `id` lies inside it before a click. A
+/// no-op when the control is already visible.
+fn scroll_preferences_to(cx: &mut gpui::VisualTestContext, id: &'static str) {
+    let scroller = cx
+        .debug_bounds("pref-scroll")
+        .expect("the Preferences body is laid out");
+    let target = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("{id} is in the sheet"));
+    let visible_top = scroller.origin.y;
+    let visible_bottom = scroller.origin.y + scroller.size.height;
+    if target.origin.y >= visible_top && target.origin.y + target.size.height <= visible_bottom {
+        return;
+    }
+    let position = gpui::point(
+        scroller.origin.x + gpui::px(4.),
+        scroller.origin.y + gpui::px(4.),
+    );
+    // A negative vertical delta reveals content below the viewport.
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(
+            gpui::px(0.),
+            scroller.center().y - target.center().y,
+        )),
+        ..Default::default()
+    });
+    draw(cx);
+}
+
+/// Every Action menu row index that is currently laid out, in menu order.
+fn menu_rows(cx: &mut gpui::VisualTestContext) -> Vec<usize> {
+    (0..64)
+        .filter(|index| {
+            cx.debug_bounds(selector(format!("menu-item-0-{index}")))
+                .is_some()
+        })
+        .collect()
+}
+
+/// The first row carrying a check mark: in the Action menu that is Show
+/// Sidebar, the first toggle after the file and export entries.
+fn first_marked_menu_row(cx: &mut gpui::VisualTestContext) -> usize {
+    (0..64)
+        .find(|index| {
+            cx.debug_bounds(selector(format!("menu-mark-0-{index}")))
+                .is_some()
+        })
+        .expect("the Action menu has a marked toggle row")
+}
+
+/// Sheets emerge with a short slide animation, and headless time only moves
+/// when the test advances it. Settle a sheet before clicking its controls.
+fn settle(cx: &mut gpui::VisualTestContext, executor: &gpui::BackgroundExecutor) {
+    executor.advance_clock(Duration::from_millis(300));
+    draw(cx);
+}
+
+fn open_preferences(
+    view: &gpui::Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+    executor: &gpui::BackgroundExecutor,
+) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_preferences(window, cx));
+    });
+    settle(cx, executor);
+}
+
+#[test]
+fn clicking_an_action_menu_row_runs_its_command() {
+    let _guard = serial();
+    let fixture = Fixture::new(2);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let settings_path = fixture.dir.path().join("settings.json");
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 2), "the archive opened");
+    assert!(
+        wait_for_row(&view, cx, "table-row-0"),
+        "the first page is laid out"
+    );
+
+    let before = Settings::load(&settings_path).value().sidebar.expanded;
+    click(cx, "toolbar-action");
+    assert!(
+        cx.debug_bounds("menu-panel-0").is_some(),
+        "the Action menu opened"
+    );
+    let row = first_marked_menu_row(cx);
+    click(cx, selector(format!("menu-item-0-{row}")));
+
+    let after = Settings::load(&settings_path).value().sidebar.expanded;
+    assert_ne!(
+        after, before,
+        "clicking the Show Sidebar row toggled the setting (row {row})"
+    );
+    assert!(
+        cx.debug_bounds("menu-panel-0").is_none(),
+        "the chosen row dismissed the menu"
+    );
+}
+
+#[test]
+fn every_preferences_control_accepts_a_click() {
+    let _guard = serial();
+    let fixture = Fixture::new(1);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let settings_path = fixture.dir.path().join("settings.json");
+    let executor = app.executor();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 1), "the archive opened");
+
+    // The first sheet is opened the way a person opens it: the Action menu
+    // ends with Preferences, About, Help (About is installed by the standard
+    // menus), so Preferences is the third row from the end.
+    click(cx, "toolbar-action");
+    let rows = menu_rows(cx);
+    let preferences = rows
+        .get(rows.len().saturating_sub(3))
+        .copied()
+        .expect("the Action menu ends with Preferences, About and Help");
+    click(cx, selector(format!("menu-item-0-{preferences}")));
+    settle(cx, &executor);
+    assert!(
+        cx.debug_bounds("pref-save").is_some(),
+        "the Preferences menu row opened the sheet (rows: {rows:?}, clicked: {preferences})"
+    );
+
+    // Every block below changes one control, saves, and reads the change back
+    // from the settings document; a control that swallows the click leaves the
+    // saved value at its default.
+    click(cx, "pref-layout-bezel-1");
+    click(cx, "pref-save");
+    settle(cx, &executor);
+    assert!(
+        cx.debug_bounds("pref-save").is_none(),
+        "Save closed the sheet"
+    );
+    assert_eq!(
+        Settings::load(&settings_path).value().layout,
+        LayoutMode::Vertical,
+        "the layout radio accepted the click"
+    );
+
+    open_preferences(&view, cx, &executor);
+    click(cx, "pref-sort-bezel-2");
+    click(cx, "pref-save");
+    settle(cx, &executor);
+    assert_eq!(
+        Settings::load(&settings_path).value().default_sort,
+        SortPreference::Subject,
+        "the sort radio accepted the click"
+    );
+
+    open_preferences(&view, cx, &executor);
+    click(cx, "pref-direction-bezel-1");
+    click(cx, "pref-save");
+    settle(cx, &executor);
+    assert_eq!(
+        Settings::load(&settings_path).value().default_direction,
+        DirectionPreference::Ascending,
+        "the direction radio accepted the click"
+    );
+
+    open_preferences(&view, cx, &executor);
+    scroll_preferences_to(cx, "pref-naming-bezel-1");
+    click(cx, "pref-naming-bezel-1");
+    click(cx, "pref-save");
+    settle(cx, &executor);
+    assert_eq!(
+        Settings::load(&settings_path).value().export_naming,
+        NamingPreference::Sequence,
+        "the naming radio accepted the click"
+    );
+
+    open_preferences(&view, cx, &executor);
+    scroll_preferences_to(cx, "pref-sidebar");
+    click(cx, "pref-sidebar");
+    click(cx, "pref-save");
+    settle(cx, &executor);
+    assert!(
+        !Settings::load(&settings_path).value().sidebar.expanded,
+        "the sidebar checkbox accepted the click"
+    );
+
+    // Opening the archive left one recent entry; Clear Recent must remove it.
+    assert!(
+        !Settings::load(&settings_path).value().recent.is_empty(),
+        "the opened archive is a recent entry"
+    );
+    open_preferences(&view, cx, &executor);
+    scroll_preferences_to(cx, "pref-recent-clear");
+    click(cx, "pref-recent-clear");
+    click(cx, "pref-save");
+    settle(cx, &executor);
+    assert!(
+        Settings::load(&settings_path).value().recent.is_empty(),
+        "Clear Recent accepted the click"
+    );
+
+    // Cancel closes the sheet without writing.
+    open_preferences(&view, cx, &executor);
+    click(cx, "pref-cancel");
+    settle(cx, &executor);
+    assert!(
+        cx.debug_bounds("pref-save").is_none(),
+        "Cancel closed the sheet"
+    );
+
+    // Change... opens the file panel as its own window. Keep it last: this
+    // test context can observe the new window but cannot drive it.
+    open_preferences(&view, cx, &executor);
+    let windows_before = cx.read(|app| app.windows().len());
+    click(cx, "pref-cache");
+    settle(cx, &executor);
+    assert_eq!(
+        cx.read(|app| app.windows().len()),
+        windows_before + 1,
+        "the cache button opened the file panel window"
+    );
+}
+
+#[test]
+fn the_preferences_sheet_offers_scale_controls() {
+    let _guard = serial();
+    let fixture = Fixture::new(1);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let settings_path = fixture.dir.path().join("settings.json");
+    let executor = app.executor();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 1), "the archive opened");
+
+    open_preferences(&view, cx, &executor);
+    for id in [
+        "scale-interface-percent",
+        "scale-text-percent",
+        "setting-switch-scale-follow-interface",
+        "scale-reset-all",
+    ] {
+        assert!(cx.debug_bounds(id).is_some(), "{id} is in the sheet");
+    }
+
+    scroll_preferences_to(cx, "scale-interface-percent");
+    let field = cx
+        .debug_bounds("scale-interface-percent")
+        .expect("the interface field is laid out");
+    // The stepper sits at the right end of the row; its upper half increases.
+    cx.simulate_click(
+        gpui::point(
+            field.origin.x + field.size.width - gpui::px(6.),
+            field.origin.y + gpui::px(4.),
+        ),
+        Modifiers::default(),
+    );
+    draw(cx);
+
+    click(cx, "pref-save");
+    settle(cx, &executor);
+    let saved = Settings::load(&settings_path).value().scale;
+    assert_eq!(
+        saved.ui_percent().get(),
+        105,
+        "the interface stepper persisted a 5% step"
+    );
+}
+
+#[test]
+fn preferences_controls_stay_usable_at_one_hundred_fifty_percent() {
+    let _guard = serial();
+    let fixture = Fixture::new(1);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let executor = app.executor();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 1), "the archive opened");
+
+    // Apply the scale the way the window does after loading settings.
+    cx.update(|_, cx| {
+        let preferences = ScalePreferences::default()
+            .with_ui_percent(ScalePercent::try_from(150).expect("supported percentage"));
+        assert!(scaling::set_preferences(preferences, cx));
+    });
+
+    open_preferences(&view, cx, &executor);
+    for id in [
+        "pref-layout-bezel-0",
+        "pref-save",
+        "pref-cache",
+        "scale-interface-percent",
+        "scale-text-percent",
+        "setting-switch-scale-follow-interface",
+        "scale-reset-all",
+    ] {
+        assert!(
+            cx.debug_bounds(id).is_some(),
+            "{id} still has bounds at 150%"
+        );
+    }
+
+    // Controls inside the scaled body still accept a click once scrolled to.
+    scroll_preferences_to(cx, "setting-switch-scale-follow-interface");
+    click(cx, "setting-switch-scale-follow-interface");
+    click(cx, "pref-cancel");
+    settle(cx, &executor);
+    assert!(
+        cx.debug_bounds("pref-save").is_none(),
+        "Cancel closed the sheet"
+    );
+    cx.update(|_, cx| {
+        assert_eq!(
+            scaling::preferences(cx).ui_percent().get(),
+            100,
+            "Cancel restores the scale the sheet opened with"
+        );
+    });
+}
+
+#[test]
+fn the_toolbar_uses_textured_pictorial_buttons() {
+    // The four toolbar controls are pictorial Silvestris toolbar items. Their
+    // painted artwork and bezel are not readable from the element tree, so
+    // what this test asserts is that all four are laid out as one same-height
+    // control band and that the stateful ones respond to a real click.
+    let _guard = serial();
+    let fixture = Fixture::new(2);
+    let mut app = TestAppContext::single();
+    install_theme(&mut app);
+    let source = fixture.source.clone();
+    let cache = fixture.cache();
+    let settings = fixture.settings();
+    let (view, cx) = app.add_window_view(move |window, cx| {
+        let session = ArchiveSession::start(cache).expect("worker lanes");
+        AppView::new(window, session, settings, Some(source), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _: &mut App| window.refresh());
+    cx.run_until_parked();
+    assert!(wait_for_rows(&view, cx, 2), "the archive opened");
+    assert!(
+        wait_for_row(&view, cx, "table-row-0"),
+        "the first page is laid out"
+    );
+
+    let controls = [
+        "toolbar-open",
+        "toolbar-threaded",
+        "toolbar-mark",
+        "toolbar-bookmark",
+    ];
+    let mut heights = Vec::new();
+    for id in controls {
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} is in the toolbar"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{id} has a real hitbox"
+        );
+        heights.push(bounds.size.height);
+    }
+    assert!(
+        heights.windows(2).all(|pair| pair[0] == pair[1]),
+        "the toolbar controls share one control height: {heights:?}"
+    );
+
+    let threaded = cx.read(|cx| view.read(cx).is_threaded());
+    click(cx, "toolbar-threaded");
+    assert_ne!(
+        cx.read(|cx| view.read(cx).is_threaded()),
+        threaded,
+        "the Threaded button accepted the click"
+    );
+    assert!(wait_for_rows(&view, cx, 2), "threading keeps both rows");
+    assert!(
+        wait_for_row(&view, cx, "table-row-0"),
+        "the threaded page is laid out"
+    );
+
+    view.update(cx, |view, cx| view.select_row(0, cx));
+    draw(cx);
+    assert_eq!(
+        cx.read(|cx| view.read(cx).selected_count()),
+        1,
+        "one row is selected before Mark is pressed"
+    );
+    click(cx, "toolbar-mark");
+    assert_eq!(
+        cx.read(|cx| view.read(cx).mark_count()),
+        1,
+        "the Mark button accepted the click"
+    );
+
+    // Open presents the file panel as its own window, which this test context
+    // cannot address; the observable response is the new window itself.
+    let windows_before = cx.read(|app| app.windows().len());
+    click(cx, "toolbar-open");
+    let windows_after = cx.read(|app| app.windows().len());
+    assert_eq!(
+        windows_after,
+        windows_before + 1,
+        "the Open button opened the file panel window"
+    );
 }
