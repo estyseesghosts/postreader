@@ -22,12 +22,13 @@ license = "MIT"
 repository = "https://github.com/estyseesghosts/postreader"
 
 [workspace.dependencies]
-# The GUI layer. Pinned to the audited Silvestris tree; the checkout sits next
-# to this repository. Only the layers the viewer uses are compiled. Go and
-# Source Code Pro are the Aqua faces; Geist Sans and Geist Mono are the Geist
-# faces, so all four themes resolve without a fallback font.
-silvestris = { path = "../../silvestris-fidelity-main/crates/silvestris", default-features = false, features = [
+# The GUI layer, built against the Silvestris v0.2.1 checkout next to this
+# repository. Only the layers the viewer uses are compiled. Go and Source Code
+# Pro are the Aqua faces; Geist Sans and Geist Mono are the Geist faces, so all
+# four themes resolve without a fallback font.
+silvestris = { path = "../../silvestris/crates/silvestris", default-features = false, features = [
     "files",
+    "preferences",
     "std-fs",
     "go",
     "source-code-pro",

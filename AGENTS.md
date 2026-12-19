@@ -62,7 +62,7 @@ features, no import and no synchronization.
 
 ## Third-party trees
 
-- Silvestris lives at `..\..\silvestris-fidelity-main`. Only additive,
+- Silvestris lives at `..\..\silvestris` (v0.2.1, commit `cb3fd8a5`). Only additive,
   generic changes belong there, gated by its own rules. Do not revert or
   reformat unrelated work in that checkout.
 - The mboxShell fork is vendored in-tree at `vendor/mboxshell`; that copy is

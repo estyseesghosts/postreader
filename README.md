@@ -33,7 +33,7 @@ The workspace expects one sibling checkout, Silvestris, a private
 repository checked out next to the workspace:
 
 ```text
-..\..\silvestris-fidelity-main   Silvestris at the pinned revision
+..\..\silvestris   Silvestris v0.2.1 (cb3fd8a5)
 ```
 
 mboxShell is vendored in-tree at `vendor/mboxshell`.

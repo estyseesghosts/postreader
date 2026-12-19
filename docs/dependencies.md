@@ -4,7 +4,7 @@
 
 | Tree | Revision | Use | Licence |
 |---|---|---|---|
-| Silvestris | `47160066f7c4856cebe420598b22784cfa0b3af8` (paged table added in `d331cc4`) | window, controls, views, files | private repository (`estyseesghosts/silvestris`, no public URL); no published licence file in the local checkout, so do not redistribute this build until that is resolved |
+| Silvestris | `cb3fd8a558d7fddc5791085959fd9d2a96ab65a0` (v0.2.1; paged table added in `d331cc4`) | window, controls, views, files | private repository (`estyseesghosts/silvestris`, no public URL); no published licence file in the local checkout, so do not redistribute this build until that is resolved |
 | GPUI / gpui_platform | `6b720973027999bae402df23d469026f4cced988` | application runtime, pinned by Silvestris | Apache-2.0 |
 | mboxShell | fork `estyseesghosts/mboxshell`, branch `postreader-headless`, commit `d773ca974b5690a48bc4467ead105cfe36870c4b`; upstream base `3abe7dcd5ce72614c88b16da64eb3a7f63c3c7cd` (dcarrero/mboxshell 1.4.2; the recorded `258c6b8` is unavailable) | parser, MIME, query grammar, exporters; vendored at `vendor/mboxshell` | MIT |
 

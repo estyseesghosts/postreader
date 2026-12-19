@@ -11,7 +11,7 @@ claim that a green build proves the native window behaves correctly.
 - Host (historical, 0.0.1 measurement): Windows,
   `x86_64-pc-windows-gnu`, Rust 1.98 toolchain from `rust-toolchain.toml`.
   The build, test and packaging records below were taken there.
-- Silvestris: `47160066f7c4856cebe420598b22784cfa0b3af8` (unchanged).
+- Silvestris: `cb3fd8a558d7fddc5791085959fd9d2a96ab65a0` (v0.2.1).
 - GPUI: Zed `6b720973027999bae402df23d469026f4cced988` (unchanged).
 - mboxShell: path dependency at the revision in `docs/dependencies.md`
   (unchanged).

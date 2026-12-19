@@ -30,9 +30,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: estyseesghosts/silvestris
-          ref: 47160066f7c4856cebe420598b22784cfa0b3af8
+          ref: cb3fd8a558d7fddc5791085959fd9d2a96ab65a0
           ssh-key: ${{ secrets.SILVESTRIS_DEPLOY_KEY }}
-          path: silvestris-fidelity-main
+          path: silvestris
 
       - name: Install the pinned toolchain
         run: rustup show
